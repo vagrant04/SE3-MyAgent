@@ -117,7 +117,8 @@ class AutonomousTravelAgent:
         self.short_memory = ShortTermMemory()
         self.status = "planning"
 
-        long_memories = self.long_memory.search(user_input, top_k=5)
+        # 不再检索长期记忆，避免被过往记录误导
+        long_memories = []
         
         # ====== 核心目的 (Core Objective) ======
         core_objective = f"初始需求: {user_input}"
@@ -350,7 +351,8 @@ class AutonomousTravelAgent:
         steps_remaining: int,
         convergence_hint: str,
     ) -> dict[str, Any]:
-        recent_short = self.short_memory.recent(limit=8)
+        # 获取本次会话全部的历史记录（不加 limit）
+        recent_short = self.short_memory.recent(limit=None)
         tool_docs = [
             {"name": t.name, "description": t.description, "parameters": t.parameters}
             for t in self.tools

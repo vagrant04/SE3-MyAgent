@@ -28,7 +28,9 @@ class ShortTermMemory:
     def add(self, event_type: str, content: str) -> None:
         self.events.append({"type": event_type, "content": content, "ts": int(time.time())})
 
-    def recent(self, limit: int = 8) -> list[dict]:
+    def recent(self, limit: int | None = 8) -> list[dict]:
+        if limit is None:
+            return self.events
         return self.events[-limit:]
 
 

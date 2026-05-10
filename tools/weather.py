@@ -172,15 +172,14 @@ class WeatherQueryTool(BaseTool):
 
         base_url = os.getenv("QWEATHER_URL")
         if not base_url:
-            raise ValueError("环境变量 OPENWEATHER_URL 未配置")
+            raise ValueError("环境变量 QWEATHER_URL 未配置")
         
         location = f"{lon:.6f},{lat:.6f}"
         forecast_days = 7 if days > 3 else 3
 
-        # 先获取城市LocationID
         try:
             geo_resp = requests.get(
-                f"https://{base_url.rstrip('/')}/v2/city/lookup",
+                f"https://{base_url.rstrip('/')}/geo/v2/city/lookup",
                 params={"location": location, "key": api_key},
                 timeout=10
             )
@@ -198,7 +197,7 @@ class WeatherQueryTool(BaseTool):
 
         try:
             weather_resp = requests.get(
-                f"https://devapi.qweather.com/v7/weather/{forecast_days}d",
+                f"https://{base_url.rstrip('/')}/v7/weather/{forecast_days}d",
                 params={"location": location_id, "key": api_key, "lang": "zh"},
                 timeout=10
             )

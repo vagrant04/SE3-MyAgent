@@ -443,6 +443,7 @@ class AutonomousTravelAgent:
             "model": self.settings.model_name,
             "messages": messages,
             "temperature": temperature,
+            "tools": [t.to_openai_function() for t in self.tools]
         }
 
         with httpx.Client(timeout=60.0) as client:

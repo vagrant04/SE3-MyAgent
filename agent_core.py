@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -102,39 +103,55 @@ class AutonomousTravelAgent:
         self.trace: list[dict[str, Any]] = []
         self.status = "idle"
         self.last_session_id: str | None = None
+        self.turn_index = 0
+        self.persistent_core_objective = ""
+        self.persistent_plan_steps: list[str] = []
+        self.persistent_plan_status: dict[int, str] = {}
+        self.all_turn_records: list[dict[str, Any]] = []
 
     def get_status(self) -> dict[str, Any]:
         return {
             "status": self.status,
             "last_session_id": self.last_session_id,
             "trace_events": len(self.trace),
+            "turn_index": self.turn_index,
+            "has_plan": bool(self.persistent_plan_steps),
         }
 
     def run(self, user_input: str) -> AgentResult:
         session_id = str(uuid.uuid4())
         self.last_session_id = session_id
         self.trace = []
-        self.short_memory = ShortTermMemory()
-        self.status = "planning"
+        self.turn_index += 1
+        self.status = "planning" if not self.persistent_plan_steps else "executing"
 
         # 不再检索长期记忆，避免被过往记录误导
         long_memories = []
-        
-        # ====== 核心目的 (Core Objective) ======
-        core_objective = f"初始需求: {user_input}"
+
+        # ====== 跨轮持久核心目标（只增不减） ======
+        if not self.persistent_core_objective:
+            self.persistent_core_objective = f"初始需求: {user_input}"
+        else:
+            self.persistent_core_objective += f"\n新一轮用户输入: {user_input}"
 
         self._emit(session_id, "thought", {"content": f"收到目标：{user_input}"})
-        if long_memories:
+        self.short_memory.add("user_input", user_input)
+
+        # ====== Phase 1: Plan 只执行一次 ======
+        if not self.persistent_plan_steps:
+            self._emit(session_id, "thought", {"content": "[Plan阶段] 正在生成初始宏观计划..."})
+            initial_plan = self._generate_initial_plan(user_input, long_memories)
+            self.persistent_plan_steps = self._extract_plan_steps(initial_plan)
+            self.persistent_plan_status = {idx: "待处理" for idx in range(1, len(self.persistent_plan_steps) + 1)}
             self._emit(
                 session_id,
                 "thought",
-                {"content": f"检索到 {len(long_memories)} 条相关长期记忆，纳入决策上下文。"},
+                {"content": f"[Plan阶段] 初始计划已生成:\n{self._render_plan_with_status()}"},
             )
+        else:
+            self._emit(session_id, "thought", {"content": "[Plan阶段] 已存在历史计划，跳过重新制定。"})
 
-        # ====== Phase 1: Plan (Plan-and-Execute 框架的 Plan 阶段) ======
-        self._emit(session_id, "thought", {"content": "[Plan阶段] 正在生成初始宏观计划..."})
-        high_level_plan = self._generate_initial_plan(user_input, long_memories)
-        self._emit(session_id, "thought", {"content": f"[Plan阶段] 初始计划已生成:\n{high_level_plan}"})
+        high_level_plan = self._render_plan_with_status()
         self.short_memory.add("plan", high_level_plan)
 
         final_response = ""
@@ -158,8 +175,7 @@ class AutonomousTravelAgent:
                     user_input=user_input,
                     step=step,
                     high_level_plan=high_level_plan,
-                    core_objective=core_objective,
-                    long_memories=long_memories,
+                    core_objective=self.persistent_core_objective,
                     steps_remaining=steps_remaining,
                     convergence_hint=convergence_hint,
                 )
@@ -187,12 +203,13 @@ class AutonomousTravelAgent:
 
             plan_update = str(decision.get("plan_update", "")).strip()
             if plan_update:
-                high_level_plan = plan_update
-                self.short_memory.add("plan", plan_update)
+                self._apply_plan_status_update(plan_update)
+                high_level_plan = self._render_plan_with_status()
+                self.short_memory.add("plan", high_level_plan)
 
             objective_update = str(decision.get("objective_update", "")).strip()
             if objective_update:
-                core_objective = f"{core_objective}\n{objective_update}"
+                self.persistent_core_objective = f"{self.persistent_core_objective}\n{objective_update}"
                 self.short_memory.add("objective", f"追加目的: {objective_update}")
 
             action = decision.get("action")
@@ -241,7 +258,7 @@ class AutonomousTravelAgent:
                     "final",
                     {
                         "final_response": final_response,
-                        "plan": high_level_plan,
+                        "plan": self._render_plan_with_status(),
                     },
                 )
                 self.long_memory.add(
@@ -261,7 +278,7 @@ class AutonomousTravelAgent:
                     "final",
                     {
                         "final_response": final_response,
-                        "plan": high_level_plan,
+                        "plan": self._render_plan_with_status(),
                         "stage": "intermediate",
                     },
                 )
@@ -281,11 +298,24 @@ class AutonomousTravelAgent:
             self._emit(
                 session_id,
                 "final",
-                {"final_response": final_response, "plan": high_level_plan},
+                {"final_response": final_response, "plan": self._render_plan_with_status()},
             )
+
+        # 强制记录本轮重要信息并累加到核心梗概，供下一轮提示词注入
+        important = self._summarize_turn_important_info(user_input=user_input, final_response=final_response)
+        self.persistent_core_objective += f"\n【第{self.turn_index}轮重要信息】{important}"
 
         # ====== 运行结束后保存 trace 到 eval_records.jsonl ======
         self._save_eval_record(session_id, user_input, final_response, self.trace)
+        self.all_turn_records.append(
+            {
+                "turn": self.turn_index,
+                "session_id": session_id,
+                "user_input": user_input,
+                "trace": self.trace,
+                "final_response": final_response,
+            }
+        )
 
         return AgentResult(
             session_id=session_id,
@@ -347,7 +377,6 @@ class AutonomousTravelAgent:
         step: int,
         high_level_plan: str,
         core_objective: str,
-        long_memories: list[dict[str, Any]],
         steps_remaining: int,
         convergence_hint: str,
     ) -> dict[str, Any]:
@@ -361,8 +390,8 @@ class AutonomousTravelAgent:
         system_prompt = (
             "你是一个自治旅行规划 Agent，不是固定 workflow。\n"
             "你必须每一轮自主选择下一步行动：反思、调用工具、或输出最终答案。\n"
-            "你有短期记忆（recent_short）和长期记忆（long_memories），请在决策中利用它们。\n"
-            "【严禁重写计划】：high_level_plan 是初始制定的唯一工作大纲。在 plan_update 中，你只能原样复制它并给各个步骤标注 [已完成] 或 [进行中]，绝对不允许删改或重新生成计划！\n"
+            "你有短期记忆（recent_short）和跨轮完整记录（all_previous_turn_records），请在决策中利用它们。\n"
+            "【执行规则】：禁止重新制定计划。你只能在 plan_update 字段里给既有步骤增加状态标记（已完成/进行中）。\n"
             "【强制上下文记录】：core_objective 记录了用户的初始需求和多轮以来的核心信息。为了防止遗忘，你必须在 objective_update 字段中提炼并记录本轮的重要信息/约束，系统会将其累加并在下轮强调。\n"
             "当信息暂不完整但已可交付阶段结果时，请使用 converge 动作主动收敛。\n"
             "当剩余步数很少时，优先收敛而不是继续发散探索。\n"
@@ -377,6 +406,9 @@ class AutonomousTravelAgent:
             "【当前的工作计划（只允许标注状态，禁止修改原始内容）】\n"
             f"{high_level_plan}\n"
             "=========================================\n"
+            "【之前轮次的完整记录（必须参考，不可忽略）】\n"
+            f"{json.dumps(self.all_turn_records, ensure_ascii=False)}\n"
+            "=========================================\n"
         )
 
         user_prompt = {
@@ -385,14 +417,10 @@ class AutonomousTravelAgent:
             "convergence_hint": convergence_hint,
             "goal": user_input,
             "recent_short": recent_short,
-            "long_memories": [
-                f"【历史参考信息（这仅是过去的记录，与本次无关）】：{mem}" 
-                for mem in long_memories
-            ] if long_memories else [],
             "available_tools": tool_docs,
             "output_schema": {
                 "thought": "string",
-                "plan_update": "string, 原样复制计划并打标签，严禁重写",
+                "plan_update": "string, 仅允许写状态标记，例如: 1:已完成;2:进行中",
                 "objective_update": "string, 强制总结本轮获得的重要信息/新约束，以累加到核心上下文中",
                 "action": {
                     "type": "tool_call | final_answer | converge | reflect",
@@ -484,3 +512,53 @@ class AutonomousTravelAgent:
         if not isinstance(data, dict):
             raise ValueError(f"模型接口返回结构异常: {type(data)}")
         return data
+
+    def _extract_plan_steps(self, plan_text: str) -> list[str]:
+        steps: list[str] = []
+        for line in plan_text.splitlines():
+            text = line.strip()
+            if not text:
+                continue
+            if re.match(r"^\d+[\.、\)]\s*", text):
+                text = re.sub(r"^\d+[\.、\)]\s*", "", text)
+                steps.append(text)
+        if not steps:
+            steps = [line.strip() for line in plan_text.splitlines() if line.strip()]
+        return steps or ["澄清需求", "查询信息", "形成行程", "收敛输出"]
+
+    def _render_plan_with_status(self) -> str:
+        lines = []
+        for idx, step_text in enumerate(self.persistent_plan_steps, start=1):
+            status = self.persistent_plan_status.get(idx, "待处理")
+            lines.append(f"{idx}. [{status}] {step_text}")
+        return "\n".join(lines)
+
+    def _apply_plan_status_update(self, plan_update: str) -> None:
+        # 只解析状态标记，不接受重写计划文本。
+        # 支持格式示例: "1:已完成;2:进行中"
+        pairs = re.split(r"[;\n]+", plan_update)
+        for pair in pairs:
+            item = pair.strip()
+            if not item:
+                continue
+            match = re.match(r"^(\d+)\s*[:：]\s*(已完成|进行中|待处理)$", item)
+            if not match:
+                continue
+            idx = int(match.group(1))
+            status = match.group(2)
+            if 1 <= idx <= len(self.persistent_plan_steps):
+                self.persistent_plan_status[idx] = status
+
+    def _summarize_turn_important_info(self, user_input: str, final_response: str) -> str:
+        tool_calls: list[str] = []
+        observations: list[str] = []
+        for ev in self.trace:
+            if ev.get("event_type") == "tool_call":
+                data = ev.get("data", {})
+                tool_calls.append(str(data.get("tool_name", "")))
+            elif ev.get("event_type") == "observation":
+                data = ev.get("data", {})
+                observations.append(str(data.get("result_summary", ""))[:80])
+        tool_part = f"工具调用={tool_calls}" if tool_calls else "工具调用=[]"
+        obs_part = f"观察摘要={observations[:3]}" if observations else "观察摘要=[]"
+        return f"用户输入={user_input}; {tool_part}; {obs_part}; 阶段输出={final_response[:120]}"

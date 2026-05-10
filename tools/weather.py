@@ -170,13 +170,17 @@ class WeatherQueryTool(BaseTool):
         if not api_key:
             return self.error_response("INVALID_KEY", "未配置 QWEATHER_KEY 环境变量")
 
+        base_url = os.getenv("QWEATHER_URL")
+        if not base_url:
+            raise ValueError("环境变量 OPENWEATHER_URL 未配置")
+        
         location = f"{lon:.6f},{lat:.6f}"
         forecast_days = 7 if days > 3 else 3
 
         # 先获取城市LocationID
         try:
             geo_resp = requests.get(
-                "https://geoapi.qweather.com/v2/city/lookup",
+                f"https://{base_url.rstrip('/')}/v2/city/lookup",
                 params={"location": location, "key": api_key},
                 timeout=10
             )
@@ -243,10 +247,6 @@ class WeatherQueryTool(BaseTool):
         if not api_key:
             return self.error_response("INVALID_KEY", "未配置 OPENWEATHER_KEY 环境变量")
 
-        base_url = os.getenv("OPENWEATHER_URL")
-        if not base_url:
-            raise ValueError("环境变量 OPENWEATHER_URL 未配置")
-
         params = {
             "lat": lat,
             "lon": lon,
@@ -258,7 +258,7 @@ class WeatherQueryTool(BaseTool):
 
         try:
             resp = requests.get(
-                f"https://{base_url.rstrip('/')}/data/3.0/onecall",
+                f"https://api.openweathermap.org/data/3.0/onecall",
                 params=params, timeout=10
             )
             resp.raise_for_status()

@@ -243,6 +243,10 @@ class WeatherQueryTool(BaseTool):
         if not api_key:
             return self.error_response("INVALID_KEY", "未配置 OPENWEATHER_KEY 环境变量")
 
+        base_url = os.getenv("OPENWEATHER_URL")
+        if not base_url:
+            raise ValueError("环境变量 OPENWEATHER_URL 未配置")
+
         params = {
             "lat": lat,
             "lon": lon,
@@ -254,7 +258,7 @@ class WeatherQueryTool(BaseTool):
 
         try:
             resp = requests.get(
-                "https://api.openweathermap.org/data/3.0/onecall",
+                f"https://{base_url.rstrip('/')}/data/3.0/onecall",
                 params=params, timeout=10
             )
             resp.raise_for_status()

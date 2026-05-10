@@ -362,29 +362,38 @@ class AutonomousTravelAgent:
             "你是一个自治旅行规划 Agent，不是固定 workflow。\n"
             "你必须每一轮自主选择下一步行动：反思、调用工具、或输出最终答案。\n"
             "你有短期记忆（recent_short）和长期记忆（long_memories），请在决策中利用它们。\n"
-            "【注意1】：high_level_plan 是你解决问题的工作步骤大纲（仅在初始时制定一次）。你可以通过输出 plan_update 字段来原样复制该大纲并为步骤打上 [已完成] 或 [进行中] 的标签，但绝对不允许重写或删减原有的计划步骤。\n"
-            "【注意2】：core_objective 是当前维持的【核心主体梗概】。如果在执行中发现了新的约束或隐含目的，请通过输出 objective_update 追加记录，确保规划过程中不偏离初始和核心目的（只增不减）。\n"
+            "【严禁重写计划】：high_level_plan 是初始制定的唯一工作大纲。在 plan_update 中，你只能原样复制它并给各个步骤标注 [已完成] 或 [进行中]，绝对不允许删改或重新生成计划！\n"
+            "【强制上下文记录】：core_objective 记录了用户的初始需求和多轮以来的核心信息。为了防止遗忘，你必须在 objective_update 字段中提炼并记录本轮的重要信息/约束，系统会将其累加并在下轮强调。\n"
             "当信息暂不完整但已可交付阶段结果时，请使用 converge 动作主动收敛。\n"
             "当剩余步数很少时，优先收敛而不是继续发散探索。\n"
             "请仅输出 JSON，不要 markdown，不要多余文字。"
         )
+        
+        context_prompt = (
+            "=========================================\n"
+            "【！！！极其重要的核心目的与上下文（绝对不能偏离）！！！】\n"
+            f"{core_objective}\n"
+            "=========================================\n"
+            "【当前的工作计划（只允许标注状态，禁止修改原始内容）】\n"
+            f"{high_level_plan}\n"
+            "=========================================\n"
+        )
+
         user_prompt = {
             "step": step,
             "steps_remaining": steps_remaining,
             "convergence_hint": convergence_hint,
-            "core_objective": core_objective,
             "goal": user_input,
-            "high_level_plan": high_level_plan,
             "recent_short": recent_short,
             "long_memories": [
-                f"【历史参考信息（请注意：这仅是过去的记录，目的地和约束可能与本次完全无关）】：{mem}" 
+                f"【历史参考信息（这仅是过去的记录，与本次无关）】：{mem}" 
                 for mem in long_memories
             ] if long_memories else [],
             "available_tools": tool_docs,
             "output_schema": {
                 "thought": "string",
-                "plan_update": "string",
-                "objective_update": "string, 追加核心目的梗概(如果没有新发现可以为空)",
+                "plan_update": "string, 原样复制计划并打标签，严禁重写",
+                "objective_update": "string, 强制总结本轮获得的重要信息/新约束，以累加到核心上下文中",
                 "action": {
                     "type": "tool_call | final_answer | converge | reflect",
                     "tool_name": "string, when type=tool_call",
@@ -398,6 +407,7 @@ class AutonomousTravelAgent:
         completion = self._request_chat_completion(
             messages=[
                 {"role": "system", "content": system_prompt},
+                {"role": "system", "content": context_prompt},
                 {"role": "user", "content": json.dumps(user_prompt, ensure_ascii=False)},
             ],
             temperature=0.2,

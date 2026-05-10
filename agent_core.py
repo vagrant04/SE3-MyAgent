@@ -117,8 +117,12 @@ class AutonomousTravelAgent:
         self.short_memory = ShortTermMemory()
         self.status = "planning"
 
-        long_memories = self.long_memory.search(user_input, top_k=5)
+        # 不再检索长期记忆，避免被过往记录误导
+        long_memories = []
         
+        # ====== 核心目的 (Core Objective) ======
+        core_objective = f"初始需求: {user_input}"
+
         self._emit(session_id, "thought", {"content": f"收到目标：{user_input}"})
         if long_memories:
             self._emit(
@@ -154,6 +158,7 @@ class AutonomousTravelAgent:
                     user_input=user_input,
                     step=step,
                     high_level_plan=high_level_plan,
+                    core_objective=core_objective,
                     long_memories=long_memories,
                     steps_remaining=steps_remaining,
                     convergence_hint=convergence_hint,
@@ -184,6 +189,11 @@ class AutonomousTravelAgent:
             if plan_update:
                 high_level_plan = plan_update
                 self.short_memory.add("plan", plan_update)
+
+            objective_update = str(decision.get("objective_update", "")).strip()
+            if objective_update:
+                core_objective = f"{core_objective}\n{objective_update}"
+                self.short_memory.add("objective", f"追加目的: {objective_update}")
 
             action = decision.get("action")
             if not isinstance(action, dict):
@@ -336,11 +346,13 @@ class AutonomousTravelAgent:
         user_input: str,
         step: int,
         high_level_plan: str,
+        core_objective: str,
         long_memories: list[dict[str, Any]],
         steps_remaining: int,
         convergence_hint: str,
     ) -> dict[str, Any]:
-        recent_short = self.short_memory.recent(limit=8)
+        # 获取本次会话全部的历史记录（不加 limit）
+        recent_short = self.short_memory.recent(limit=None)
         tool_docs = [
             {"name": t.name, "description": t.description, "parameters": t.parameters}
             for t in self.tools
@@ -350,7 +362,8 @@ class AutonomousTravelAgent:
             "你是一个自治旅行规划 Agent，不是固定 workflow。\n"
             "你必须每一轮自主选择下一步行动：反思、调用工具、或输出最终答案。\n"
             "你有短期记忆（recent_short）和长期记忆（long_memories），请在决策中利用它们。\n"
-            "【注意】：high_level_plan 是你解决问题的工作步骤计划。你可以通过输出 plan_update 字段来更新这个计划的状态（例如：给已完成的步骤打上[已完成]标签，或者追加新的工作步骤）。\n"
+            "【注意1】：high_level_plan 是你解决问题的工作步骤大纲（仅在初始时制定一次）。你可以通过输出 plan_update 字段来原样复制该大纲并为步骤打上 [已完成] 或 [进行中] 的标签，但绝对不允许重写或删减原有的计划步骤。\n"
+            "【注意2】：core_objective 是当前维持的【核心主体梗概】。如果在执行中发现了新的约束或隐含目的，请通过输出 objective_update 追加记录，确保规划过程中不偏离初始和核心目的（只增不减）。\n"
             "当信息暂不完整但已可交付阶段结果时，请使用 converge 动作主动收敛。\n"
             "当剩余步数很少时，优先收敛而不是继续发散探索。\n"
             "请仅输出 JSON，不要 markdown，不要多余文字。"
@@ -359,6 +372,7 @@ class AutonomousTravelAgent:
             "step": step,
             "steps_remaining": steps_remaining,
             "convergence_hint": convergence_hint,
+            "core_objective": core_objective,
             "goal": user_input,
             "high_level_plan": high_level_plan,
             "recent_short": recent_short,
@@ -370,6 +384,7 @@ class AutonomousTravelAgent:
             "output_schema": {
                 "thought": "string",
                 "plan_update": "string",
+                "objective_update": "string, 追加核心目的梗概(如果没有新发现可以为空)",
                 "action": {
                     "type": "tool_call | final_answer | converge | reflect",
                     "tool_name": "string, when type=tool_call",
@@ -430,6 +445,7 @@ class AutonomousTravelAgent:
             "model": self.settings.model_name,
             "messages": messages,
             "temperature": temperature,
+            "tools": [t.to_openai_function() for t in self.tools]
         }
 
         with httpx.Client(timeout=60.0) as client:

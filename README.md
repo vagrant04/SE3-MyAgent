@@ -40,3 +40,9 @@ copy .env.example .env
 ```powershell
 python cli.py
 ```
+
+
+
+## 项目迭代二演示视频地址：
+
+https://box.nju.edu.cn/f/66fe7be4c7024c2285ef/

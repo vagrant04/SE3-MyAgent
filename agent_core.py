@@ -10,6 +10,7 @@ from typing import Any, Callable
 import httpx
 
 from config import Settings
+from conversation import ConversationManager
 from memory import LongTermMemory, ShortTermMemory
 from tools import get_all_tools
 
@@ -94,11 +95,14 @@ class AutonomousTravelAgent:
         self,
         settings: Settings,
         event_callback: Callable[[dict[str, Any]], None] | None = None,
+        conversation_manager: ConversationManager | None = None,
     ) -> None:
         self.settings = settings
         self.tools = get_all_tools()
+        self.enabled_tools: set[str] = {t.name for t in self.tools}
         self.short_memory = ShortTermMemory()
         self.long_memory = LongTermMemory(settings.long_term_memory_file)
+        self.conversation_manager = conversation_manager
         self.event_callback = event_callback
         self.trace: list[dict[str, Any]] = []
         self.status = "idle"
@@ -194,101 +198,132 @@ class AutonomousTravelAgent:
                     "final",
                     {"final_response": final_response, "plan": high_level_plan},
                 )
+                if self.conversation_manager:
+                    self.conversation_manager.write_record(
+                        self.conversation_manager.get_active_id() or "",
+                        {"role": "agent", "content": self._build_partial_response(final_response), "session_id": session_id, "status": "error"},
+                    )
                 break
 
-            thought = str(decision.get("thought", "")).strip()
-            if thought:
-                self.short_memory.add("thought", thought)
-                self._emit(session_id, "thought", {"content": thought})
+            try:
+                thought = str(decision.get("thought", "")).strip()
+                if thought:
+                    self.short_memory.add("thought", thought)
+                    self._emit(session_id, "thought", {"content": thought})
 
-            plan_update = str(decision.get("plan_update", "")).strip()
-            if plan_update:
-                self._apply_plan_status_update(plan_update)
-                high_level_plan = self._render_plan_with_status()
-                self.short_memory.add("plan", high_level_plan)
+                plan_update = str(decision.get("plan_update", "")).strip()
+                if plan_update:
+                    self._apply_plan_status_update(plan_update)
+                    high_level_plan = self._render_plan_with_status()
+                    self.short_memory.add("plan", high_level_plan)
 
-            objective_update = str(decision.get("objective_update", "")).strip()
-            if objective_update:
-                self.persistent_core_objective = f"{self.persistent_core_objective}\n{objective_update}"
-                self.short_memory.add("objective", f"追加目的: {objective_update}")
+                objective_update = str(decision.get("objective_update", "")).strip()
+                if objective_update:
+                    self.persistent_core_objective = f"{self.persistent_core_objective}\n{objective_update}"
+                    self.short_memory.add("objective", f"追加目的: {objective_update}")
 
-            action = decision.get("action")
-            if not isinstance(action, dict):
-                action = {}
-            action_type = str(action.get("type", "reflect")).strip()
+                action = decision.get("action")
+                if not isinstance(action, dict):
+                    action = {}
+                action_type = str(action.get("type", "reflect")).strip()
 
-            if action_type == "tool_call":
-                tool_name = str(action.get("tool_name", "")).strip()
-                arguments = action.get("arguments", {}) or {}
+                if action_type == "tool_call":
+                    tool_name = str(action.get("tool_name", "")).strip()
+                    arguments = action.get("arguments", {}) or {}
 
-                tool_event = {
-                    "tool_name": tool_name,
-                    "params": arguments,
-                    "source_spec": "e:/se3/iteration2/agent工具调用需求文档.md",
-                }
-                self._emit(session_id, "tool_call", tool_event)
-                self.short_memory.add("tool_call", json.dumps(tool_event, ensure_ascii=False))
+                    tool_event = {
+                        "tool_name": tool_name,
+                        "params": arguments,
+                        "source_spec": "e:/se3/iteration2/agent工具调用需求文档.md",
+                    }
+                    self._emit(session_id, "tool_call", tool_event)
+                    self.short_memory.add("tool_call", json.dumps(tool_event, ensure_ascii=False))
 
-                # 实际执行工具
-                target_tool = next((t for t in self.tools if t.name == tool_name), None)
-                if target_tool:
-                    try:
-                        tool_result = target_tool.execute(**arguments)
-                        result_summary = json.dumps(tool_result, ensure_ascii=False)
-                    except Exception as e:
-                        result_summary = f"工具执行异常: {e}"
-                else:
-                    result_summary = f"未找到名为 {tool_name} 的工具"
+                    # 实际执行工具
+                    target_tool = next((t for t in self.tools if t.name == tool_name), None)
+                    if target_tool:
+                        try:
+                            tool_result = target_tool.execute(**arguments)
+                            result_summary = json.dumps(tool_result, ensure_ascii=False)
+                        except Exception as e:
+                            result_summary = f"工具执行异常: {e}"
+                    else:
+                        result_summary = f"未找到名为 {tool_name} 的工具"
 
-                observation = {
-                    "tool_name": tool_name,
-                    "result_summary": result_summary,
-                }
-                self._emit(session_id, "observation", observation)
-                self.short_memory.add("observation", observation["result_summary"])
-                continue
+                    observation = {
+                        "tool_name": tool_name,
+                        "result_summary": result_summary,
+                    }
+                    self._emit(session_id, "observation", observation)
+                    self.short_memory.add("observation", observation["result_summary"])
+                    continue
 
-            if action_type == "final_answer":
-                final_response = str(action.get("final_answer", "")).strip()
-                if not final_response:
-                    final_response = "已完成当前轮规划。"
+                if action_type == "final_answer":
+                    final_response = str(action.get("final_answer", "")).strip()
+                    if not final_response:
+                        final_response = "已完成当前轮规划。"
+                    self.status = "finished"
+                    self._emit(
+                        session_id,
+                        "final",
+                        {
+                            "final_response": final_response,
+                            "plan": self._render_plan_with_status(),
+                        },
+                    )
+                    self.long_memory.add(
+                        content=f"用户需求: {user_input}\n最终答复: {final_response}",
+                        tags=["travel", "final"],
+                    )
+                    if self.conversation_manager:
+                        self.conversation_manager.write_record(
+                            self.conversation_manager.get_active_id() or "",
+                            {"role": "agent", "content": final_response, "session_id": session_id, "status": "final"},
+                        )
+                    break
+
+                if action_type == "converge":
+                    summary = str(action.get("summary", "")).strip()
+                    if not summary:
+                        summary = "已进行阶段性收敛，可继续补充约束进入下一轮规划。"
+                    final_response = summary
+                    self.status = "finished"
+                    self._emit(
+                        session_id,
+                        "final",
+                        {
+                            "final_response": final_response,
+                            "plan": self._render_plan_with_status(),
+                            "stage": "intermediate",
+                        },
+                    )
+                    self.long_memory.add(
+                        content=f"用户需求: {user_input}\n阶段性收敛: {final_response}",
+                        tags=["travel", "intermediate"],
+                    )
+                    if self.conversation_manager:
+                        self.conversation_manager.write_record(
+                            self.conversation_manager.get_active_id() or "",
+                            {"role": "agent", "content": final_response, "session_id": session_id, "status": "converge"},
+                        )
+                    break
+
+                self.short_memory.add("reflect", "继续下一步决策")
+            except Exception as exc:
                 self.status = "finished"
+                final_response = f"执行异常: {exc}"
+                self._emit(session_id, "error", {"message": final_response})
                 self._emit(
                     session_id,
                     "final",
-                    {
-                        "final_response": final_response,
-                        "plan": self._render_plan_with_status(),
-                    },
+                    {"final_response": final_response, "plan": high_level_plan},
                 )
-                self.long_memory.add(
-                    content=f"用户需求: {user_input}\n最终答复: {final_response}",
-                    tags=["travel", "final"],
-                )
+                if self.conversation_manager:
+                    self.conversation_manager.write_record(
+                        self.conversation_manager.get_active_id() or "",
+                        {"role": "agent", "content": self._build_partial_response(final_response), "session_id": session_id, "status": "error"},
+                    )
                 break
-
-            if action_type == "converge":
-                summary = str(action.get("summary", "")).strip()
-                if not summary:
-                    summary = "已进行阶段性收敛，可继续补充约束进入下一轮规划。"
-                final_response = summary
-                self.status = "finished"
-                self._emit(
-                    session_id,
-                    "final",
-                    {
-                        "final_response": final_response,
-                        "plan": self._render_plan_with_status(),
-                        "stage": "intermediate",
-                    },
-                )
-                self.long_memory.add(
-                    content=f"用户需求: {user_input}\n阶段性收敛: {final_response}",
-                    tags=["travel", "intermediate"],
-                )
-                break
-
-            self.short_memory.add("reflect", "继续下一步决策")
 
         if self.status != "finished":
             self.status = "finished"
@@ -300,6 +335,11 @@ class AutonomousTravelAgent:
                 "final",
                 {"final_response": final_response, "plan": self._render_plan_with_status()},
             )
+            if self.conversation_manager:
+                self.conversation_manager.write_record(
+                    self.conversation_manager.get_active_id() or "",
+                    {"role": "agent", "content": self._build_partial_response(final_response), "session_id": session_id, "status": "max_steps"},
+                )
 
         # 强制记录本轮重要信息并累加到核心梗概，供下一轮提示词注入
         important = self._summarize_turn_important_info(user_input=user_input, final_response=final_response)
@@ -384,7 +424,7 @@ class AutonomousTravelAgent:
         recent_short = self.short_memory.recent(limit=None)
         tool_docs = [
             {"name": t.name, "description": t.description, "parameters": t.parameters}
-            for t in self.tools
+            for t in self.tools if t.name in self.enabled_tools
         ]
 
         system_prompt = (
@@ -512,6 +552,21 @@ class AutonomousTravelAgent:
         if not isinstance(data, dict):
             raise ValueError(f"模型接口返回结构异常: {type(data)}")
         return data
+
+    def _build_partial_response(self, final_msg: str) -> str:
+        """将 trace 中的已有输出 + 最终消息拼成完整记录"""
+        parts: list[str] = []
+        for ev in self.trace:
+            et = ev.get("event_type", "")
+            data = ev.get("data", {})
+            if et == "thought":
+                parts.append(f"[思考] {data.get('content', '')}")
+            elif et == "tool_call":
+                parts.append(f"[工具调用] {data.get('tool_name', '')}")
+            elif et == "observation":
+                parts.append(f"[观察] {data.get('result_summary', '')[:200]}")
+        parts.append(final_msg)
+        return "\n".join(parts)
 
     def _extract_plan_steps(self, plan_text: str) -> list[str]:
         steps: list[str] = []

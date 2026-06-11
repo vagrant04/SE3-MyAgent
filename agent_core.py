@@ -11,6 +11,7 @@ import httpx
 
 from config import Settings
 from conversation import ConversationManager
+from knowledge import SharedKnowledgeBase
 from memory import LongTermMemory, ShortTermMemory
 from tools import get_all_tools
 
@@ -96,6 +97,7 @@ class AutonomousTravelAgent:
         settings: Settings,
         event_callback: Callable[[dict[str, Any]], None] | None = None,
         conversation_manager: ConversationManager | None = None,
+        knowledge_base: SharedKnowledgeBase | None = None,
     ) -> None:
         self.settings = settings
         self.tools = get_all_tools()
@@ -103,6 +105,8 @@ class AutonomousTravelAgent:
         self.short_memory = ShortTermMemory()
         self.long_memory = LongTermMemory(settings.long_term_memory_file)
         self.conversation_manager = conversation_manager
+        self.knowledge_base = knowledge_base or SharedKnowledgeBase()
+        self.shared_knowledge: list[str] = []
         self.event_callback = event_callback
         self.trace: list[dict[str, Any]] = []
         self.status = "idle"
@@ -131,6 +135,18 @@ class AutonomousTravelAgent:
 
         # 不再检索长期记忆，避免被过往记录误导
         long_memories = []
+
+        # ====== 跨对话知识共享：按相关性检索已沉淀的用户偏好/约束 ======
+        self.shared_knowledge = [
+            str(item.get("content", ""))
+            for item in self.knowledge_base.search(user_input, top_k=3)
+        ]
+        if self.shared_knowledge:
+            self._emit(
+                session_id,
+                "thought",
+                {"content": "[跨对话知识] 已注入相关用户偏好:\n- " + "\n- ".join(self.shared_knowledge)},
+            )
 
         # ====== 跨轮持久核心目标（只增不减） ======
         if not self.persistent_core_objective:
@@ -345,6 +361,9 @@ class AutonomousTravelAgent:
         important = self._summarize_turn_important_info(user_input=user_input, final_response=final_response)
         self.persistent_core_objective += f"\n【第{self.turn_index}轮重要信息】{important}"
 
+        # ====== 跨对话知识共享：提炼本轮可复用的用户偏好/约束并沉淀 ======
+        self._extract_and_store_preferences(user_input=user_input, final_response=final_response)
+
         # ====== 运行结束后保存 trace 到 eval_records.jsonl ======
         self._save_eval_record(session_id, user_input, final_response, self.trace)
         self.all_turn_records.append(
@@ -377,6 +396,10 @@ class AutonomousTravelAgent:
         )
         user_prompt = {
             "goal": user_input,
+            "shared_user_preferences": [
+                f"【跨对话已知用户偏好（供参考，若与本次需求冲突以本次为准）】：{pref}"
+                for pref in self.shared_knowledge
+            ] if self.shared_knowledge else [],
             "long_memories": [
                 f"【历史参考信息（请注意：这仅是过去的记录，目的地和约束可能与本次完全无关）】：{mem}" 
                 for mem in long_memories
@@ -442,6 +465,9 @@ class AutonomousTravelAgent:
             "=========================================\n"
             "【！！！极其重要的核心目的与上下文（绝对不能偏离）！！！】\n"
             f"{core_objective}\n"
+            "=========================================\n"
+            "【跨对话已知用户偏好（供参考，非本轮硬约束；与本次需求冲突时以本次为准）】\n"
+            f"{json.dumps(self.shared_knowledge, ensure_ascii=False)}\n"
             "=========================================\n"
             "【当前的工作计划（只允许标注状态，禁止修改原始内容）】\n"
             f"{high_level_plan}\n"
@@ -617,3 +643,47 @@ class AutonomousTravelAgent:
         tool_part = f"工具调用={tool_calls}" if tool_calls else "工具调用=[]"
         obs_part = f"观察摘要={observations[:3]}" if observations else "观察摘要=[]"
         return f"用户输入={user_input}; {tool_part}; {obs_part}; 阶段输出={final_response[:120]}"
+
+    def _extract_and_store_preferences(self, user_input: str, final_response: str) -> None:
+        """提炼本轮可跨对话复用的用户偏好/约束，去重后写入共享知识库。"""
+        system_prompt = (
+            "你是信息抽取助手。请从下面的对话信息中，提炼出【可跨不同行程复用的用户长期偏好或硬约束】，"
+            "例如预算上限、出行风格（如不爱爬山/喜欢自然风光）、忌口、同行人构成、交通偏好等。\n"
+            "只提炼明确、稳定、与具体某次目的地无关的偏好；忽略一次性的临时信息和具体行程细节。\n"
+            "请仅输出 JSON：{\"preferences\": [\"...\", \"...\"]}，没有可提炼的则返回 {\"preferences\": []}。"
+        )
+        user_prompt = {
+            "user_input": user_input,
+            "core_objective": self.persistent_core_objective[-2000:],
+            "final_response": final_response[:1500],
+        }
+        try:
+            completion = self._request_chat_completion(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(user_prompt, ensure_ascii=False)},
+                ],
+                temperature=0.1,
+            )
+            content = _extract_model_content(completion) or "{}"
+            data = _safe_json_loads(content)
+        except Exception:
+            return
+
+        preferences = data.get("preferences", []) if isinstance(data, dict) else []
+        if not isinstance(preferences, list):
+            return
+        source_id = (
+            self.conversation_manager.get_active_id()
+            if self.conversation_manager
+            else None
+        )
+        for pref in preferences:
+            text = str(pref).strip()
+            if text:
+                self.knowledge_base.add(
+                    content=text,
+                    tags=["preference"],
+                    source_conversation_id=source_id,
+                )
+

@@ -122,6 +122,15 @@ class AutonomousTravelAgent:
             "has_plan": bool(self.persistent_plan_steps),
         }
 
+    def reload_tools(self) -> list[str]:
+        """
+        重新加载所有工具（包括用户上传的动态技能），
+        刷新 enabled_tools 集合。返回当前工具名称列表。
+        """
+        self.tools = get_all_tools()
+        self.enabled_tools = {t.name for t in self.tools}
+        return [t.name for t in self.tools]
+
     def run(self, user_input: str) -> AgentResult:
         session_id = str(uuid.uuid4())
         self.last_session_id = session_id

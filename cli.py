@@ -77,6 +77,7 @@ def main() -> None:
             print("  /list    - 列出并切换对话（上下键选择）")
             print("  /delete  - 交互式删除对话")
             print("  /tool    - 管理工具（启用/禁用）")
+            print("  /skill   - 管理上传的技能（列出/上传/移除/创建）")
             print("  /status  - 查看 Agent 内部状态")
             print("  /quit    - 退出")
             continue
@@ -88,6 +89,84 @@ def main() -> None:
             if selected is not None:
                 agent.enabled_tools = set(selected)
                 print(f"已更新: {', '.join(sorted(agent.enabled_tools)) if agent.enabled_tools else '(全部关闭)'}")
+            continue
+
+        if user_text == "/skill":
+            from skill_manager import get_skill_manager
+            mgr = get_skill_manager()
+            action = questionary.select(
+                "技能管理:",
+                choices=[
+                    questionary.Choice("列出已安装技能", value="list"),
+                    questionary.Choice("上传新技能", value="upload"),
+                    questionary.Choice("移除技能", value="remove"),
+                    questionary.Choice("重新加载技能", value="reload"),
+                    questionary.Choice("交互式创建技能", value="create"),
+                    questionary.Choice("返回", value="back"),
+                ],
+            ).ask()
+
+            if action == "list":
+                skills = mgr.list_skills()
+                if not skills:
+                    print("暂无已安装的技能。使用「上传新技能」或「交互式创建技能」来添加。")
+                else:
+                    for s in skills:
+                        status_icon = "✓" if s["status"] == "enabled" else "✗"
+                        installed = s.get("installed_at", "")[:16] if s.get("installed_at") else "?"
+                        print(f"  {status_icon} {s['name']}  ({s['filename']})  安装于: {installed}")
+
+            elif action == "upload":
+                filepath = questionary.path("输入技能文件路径 (.py 文件):").ask()
+                if filepath:
+                    result = mgr.register_skill(filepath)
+                    if result["status"] == "success":
+                        agent.reload_tools()
+                        print(f"技能 '{result['tool_name']}' 已上传并启用。")
+                    else:
+                        print(f"上传失败: {result.get('error', '未知错误')}")
+                else:
+                    print("已取消。")
+
+            elif action == "remove":
+                skills = mgr.list_skills()
+                if not skills:
+                    print("暂无已安装的技能。")
+                else:
+                    choices = [
+                        questionary.Choice(f"{s['name']} ({s['filename']})", value=s["name"])
+                        for s in skills
+                    ]
+                    choices.append(questionary.Choice("返回", value="__back__"))
+                    target = questionary.select("选择要移除的技能:", choices=choices).ask()
+                    if target and target != "__back__":
+                        confirmed = questionary.confirm(f"确认移除技能 '{target}'？").ask()
+                        if confirmed:
+                            result = mgr.unregister_skill(target)
+                            if result["status"] == "success":
+                                agent.reload_tools()
+                                print(f"技能 '{target}' 已移除。")
+                            else:
+                                print(f"移除失败: {result.get('error', '未知错误')}")
+
+            elif action == "reload":
+                names = agent.reload_tools()
+                dynamic_count = len(mgr.get_dynamic_tools())
+                print(f"已重新加载。当前共 {len(names)} 个工具（内置 {len(names) - dynamic_count} + 技能 {dynamic_count}）。")
+
+            elif action == "create":
+                print("交互式技能创建向导...\n")
+                result = mgr.create_skill_interactive()
+                if result["status"] == "success":
+                    agent.reload_tools()
+                    print(f"技能 '{result['tool_name']}' 已创建并启用。")
+                    print(f"文件: skills/{result['filename']}")
+                    print(f"你可以编辑此文件来完善技能逻辑。")
+                elif result["status"] == "cancelled":
+                    print("已取消创建。")
+                else:
+                    print(f"创建失败: {result.get('error', '未知错误')}")
+
             continue
 
         if user_text == "/status":

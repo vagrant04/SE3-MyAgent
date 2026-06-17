@@ -1,6 +1,6 @@
 """
 工具层入口
-自动注册所有工具，提供统一的工具列表供Agent核心使用
+自动注册所有工具（内置 + 用户上传），提供统一的工具列表供Agent核心使用
 """
 from .base import BaseTool
 from .attraction import AttractionSearchTool
@@ -9,8 +9,8 @@ from .transport import TransportDistanceTool
 from .budget import BudgetCurrencyTool, ExchangeRateTool
 
 
-def get_all_tools() -> list[BaseTool]:
-    """返回所有已注册工具的实例列表"""
+def _get_builtin_tools() -> list[BaseTool]:
+    """返回内置工具的实例列表"""
     return [
         AttractionSearchTool(),
         WeatherQueryTool(),
@@ -18,6 +18,19 @@ def get_all_tools() -> list[BaseTool]:
         BudgetCurrencyTool(),
         ExchangeRateTool(),
     ]
+
+
+def get_all_tools() -> list[BaseTool]:
+    """返回所有已注册工具的实例列表（内置 + 用户上传技能）"""
+    tools = _get_builtin_tools()
+    try:
+        from skill_manager import get_skill_manager
+        dynamic = get_skill_manager().get_dynamic_tools()
+        tools = tools + dynamic
+    except Exception:
+        # 技能目录损坏或加载失败时优雅降级，不影响内置工具
+        pass
+    return tools
 
 
 def get_tool_by_name(name: str) -> BaseTool | None:

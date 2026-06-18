@@ -1,0 +1,9 @@
+{
+  "skills": {
+    "search_local_events": {
+      "filename": "local_events.py",
+      "status": "enabled",
+      "installed_at": "2026-06-14T07:42:07.786068+00:00"
+    }
+  }
+}

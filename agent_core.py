@@ -11,8 +11,9 @@ import httpx
 
 from config import Settings
 from conversation import ConversationManager
-from knowledge import SharedKnowledgeBase
-from memory import LongTermMemory, ShortTermMemory
+from knowledge_base import KnowledgeBase
+from memory import LongTermMemory, ShortTermMemory, WorkingMemory
+from multi_agent import ExecutionMode, PlannerAgent, ReviewerAgent, ToolAgent
 from tools import get_all_tools
 
 
@@ -102,8 +103,10 @@ class AutonomousTravelAgent:
         self.settings = settings
         self.tools = get_all_tools()
         self.enabled_tools: set[str] = {t.name for t in self.tools}
-        self.short_memory = ShortTermMemory()
+        self.short_memory = ShortTermMemory(window_size=20, _settings=settings)
         self.long_memory = LongTermMemory(settings.long_term_memory_file)
+        self.working_memory = WorkingMemory()
+        self.knowledge_base = KnowledgeBase(settings.knowledge_base_file)
         self.conversation_manager = conversation_manager
         self.knowledge_base = knowledge_base or SharedKnowledgeBase()
         self.shared_knowledge: list[str] = []
@@ -116,6 +119,12 @@ class AutonomousTravelAgent:
         self.persistent_plan_steps: list[str] = []
         self.persistent_plan_status: dict[int, str] = {}
         self.all_turn_records: list[dict[str, Any]] = []
+        # Multi-Agent 子Agent
+        self.planner_agent = PlannerAgent(settings)
+        self.tool_agent = ToolAgent(settings)
+        self.reviewer_agent = ReviewerAgent(settings)
+        # 执行模式
+        self.execution_mode: str = ExecutionMode.HYBRID
 
     def get_status(self) -> dict[str, Any]:
         return {
@@ -124,6 +133,8 @@ class AutonomousTravelAgent:
             "trace_events": len(self.trace),
             "turn_index": self.turn_index,
             "has_plan": bool(self.persistent_plan_steps),
+            "execution_mode": self.execution_mode,
+            "knowledge_base": self.knowledge_base.stats(),
         }
 
     def run(self, user_input: str) -> AgentResult:
@@ -134,7 +145,8 @@ class AutonomousTravelAgent:
         self.status = "planning" if not self.persistent_plan_steps else "executing"
 
         # 不再检索长期记忆，避免被过往记录误导
-        long_memories = []
+        # 改为：检索与当前输入相关的长期记忆，注入上下文
+        long_mem_context = self.long_memory.render_for_context(user_input, top_k=3, max_chars=500)
 
         # ====== 跨对话知识共享：按相关性检索已沉淀的用户偏好/约束 ======
         self.shared_knowledge = [
@@ -157,69 +169,299 @@ class AutonomousTravelAgent:
         self._emit(session_id, "thought", {"content": f"收到目标：{user_input}"})
         self.short_memory.add("user_input", user_input)
 
-        # ====== Phase 1: Plan 只执行一次 ======
-        if not self.persistent_plan_steps:
-            self._emit(session_id, "thought", {"content": "[Plan阶段] 正在生成初始宏观计划..."})
-            initial_plan = self._generate_initial_plan(user_input, long_memories)
-            self.persistent_plan_steps = self._extract_plan_steps(initial_plan)
-            self.persistent_plan_status = {idx: "待处理" for idx in range(1, len(self.persistent_plan_steps) + 1)}
+        # ====== RAG: 检索外部知识库 ======
+        rag_results = self.knowledge_base.search(query=user_input, top_k=5)
+        rag_context = ""
+        if rag_results:
+            rag_parts = []
+            for r in rag_results:
+                rag_parts.append(
+                    f"[来源: {r['source']} | 分类: {r['category']} | 相关度: {r['score']}]\n{r['content']}"
+                )
+            rag_context = "\n\n".join(rag_parts)
             self._emit(
                 session_id,
                 "thought",
-                {"content": f"[Plan阶段] 初始计划已生成:\n{self._render_plan_with_status()}"},
+                {"content": f"[RAG检索] 从知识库检索到 {len(rag_results)} 条相关知识，来源: {', '.join(r['source'] for r in rag_results)}"},
             )
+        else:
+            self._emit(session_id, "thought", {"content": "[RAG检索] 知识库中未检索到相关知识"})
+
+        # ====== 执行模式选择 ======
+        self.execution_mode = ExecutionMode.select_mode(user_input)
+        self._emit(
+            session_id,
+            "thought",
+            {"content": f"[执行模式] 当前模式: {self.execution_mode} (workflow=固定流程, autonomous=自治循环, hybrid=混合)"},
+        )
+
+        # ====== Multi-Agent: PlannerAgent 分析需求 ======
+        if self.execution_mode in (ExecutionMode.WORKFLOW, ExecutionMode.HYBRID):
+            self._emit(session_id, "thought", {"content": "[PlannerAgent] 正在分析需求并分配任务..."})
+            # 传入历史上下文，让Planner知道之前已经做了什么
+            history_context = ""
+            if self.all_turn_records:
+                prev_summaries = []
+                for t in self.all_turn_records:
+                    prev_summaries.append(f"第{t.get('turn', '?')}轮 用户: {t.get('user_input', '')} → 回答: {t.get('final_response', '')[:200]}")
+                history_context = "之前对话摘要:\n" + "\n".join(prev_summaries)
+            planner_result = self.planner_agent.analyze_and_plan(user_input, rag_context, history_context)
+            if planner_result.get("plan_steps"):
+                self._emit(
+                    session_id,
+                    "thought",
+                    {"content": f"[PlannerAgent] 任务分析完成，建议模式: {planner_result.get('execution_mode', self.execution_mode)}"},
+                )
+                # 如果Planner建议的模式更优，采纳
+                suggested_mode = planner_result.get("execution_mode", "")
+                if suggested_mode in (ExecutionMode.WORKFLOW, ExecutionMode.AUTONOMOUS, ExecutionMode.HYBRID):
+                    self.execution_mode = suggested_mode
+
+        # ====== 根据执行模式分发 ======
+        if self.execution_mode == ExecutionMode.WORKFLOW:
+            result = self._run_workflow(session_id, user_input, rag_context, planner_result if self.execution_mode in (ExecutionMode.WORKFLOW, ExecutionMode.HYBRID) else {}, long_mem_context)
+        elif self.execution_mode == ExecutionMode.AUTONOMOUS:
+            result = self._run_autonomous(session_id, user_input, rag_context, long_mem_context)
+        else:  # HYBRID
+            result = self._run_hybrid(session_id, user_input, rag_context, planner_result if self.execution_mode in (ExecutionMode.WORKFLOW, ExecutionMode.HYBRID) else {}, long_mem_context)
+
+        return result
+
+    # ── Workflow模式: 固定流程 Plan → Tool → Review → Output ──────────────
+
+    def _run_workflow(
+        self,
+        session_id: str,
+        user_input: str,
+        rag_context: str,
+        planner_result: dict[str, Any],
+        long_mem_context: str = "",
+    ) -> AgentResult:
+        """Workflow模式：按固定流程执行，适合简单查询"""
+        self._emit(session_id, "thought", {"content": "[Workflow模式] 开始固定流程执行"})
+
+        # Step 1: Plan（使用PlannerAgent结果或生成新计划）
+        if not self.persistent_plan_steps:
+            self._emit(session_id, "thought", {"content": "[Workflow-Plan] 正在生成计划..."})
+            initial_plan = self._generate_initial_plan(user_input, [])
+            self.persistent_plan_steps = self._extract_plan_steps(initial_plan)
+            self.persistent_plan_status = {idx: "待处理" for idx in range(1, len(self.persistent_plan_steps) + 1)}
+            self._emit(session_id, "thought", {"content": f"[Workflow-Plan] 计划已生成:\n{self._render_plan_with_status()}"})
+        high_level_plan = self._render_plan_with_status()
+        self.short_memory.add("plan", high_level_plan)
+
+        # Step 2: Tool（按计划步骤依次调用工具）
+        collected_info: list[dict[str, Any]] = []
+
+        # 继承上一轮的工具查询结果，避免"继续"时丢失上下文
+        for prev_turn in self.all_turn_records:
+            for ev in prev_turn.get("trace", []):
+                if ev.get("event_type") == "observation":
+                    collected_info.append({
+                        "tool": ev["data"].get("tool_name", ""),
+                        "result": ev["data"].get("result_summary", ""),
+                        "from_previous_turn": True,
+                    })
+
+        plan_steps_from_planner = planner_result.get("plan_steps", [])
+
+        if plan_steps_from_planner:
+            # 获取所有真实工具名
+            real_tool_names = {t.name for t in self.tools}
+            # 使用PlannerAgent分配的任务
+            for ps in plan_steps_from_planner:
+                if ps.get("agent") == "tool_agent" and ps.get("tools_needed"):
+                    # 过滤掉不存在的工具名
+                    valid_tools = [tn for tn in ps["tools_needed"] if tn in real_tool_names]
+                    if not valid_tools:
+                        # Planner给了错误工具名，尝试模糊匹配
+                        for tn in ps["tools_needed"]:
+                            for real_t in self.tools:
+                                if tn in real_t.name or real_t.name in tn:
+                                    valid_tools.append(real_t.name)
+                                    break
+                    for tool_name in valid_tools:
+                        self._emit(session_id, "thought", {"content": f"[Workflow-Tool] 执行任务: {ps.get('task', '')}，工具: {tool_name}"})
+                        tool_decision = self.tool_agent.decide_tool_call(
+                            task=ps.get("task", ""),
+                            available_tools=[{"name": t.name, "description": t.description, "parameters": t.parameters} for t in self.tools if t.name == tool_name],
+                            context=rag_context,
+                        )
+                        # 防御：确保tool_decision是dict
+                        if not isinstance(tool_decision, dict):
+                            tool_decision = {}
+                        if tool_decision.get("tool_name"):
+                            tool_result = self.tool_agent.execute_tool(tool_decision["tool_name"], tool_decision.get("arguments", {}))
+                            result_summary = json.dumps(tool_result, ensure_ascii=False)
+                            self._emit(session_id, "tool_call", {"tool_name": tool_decision["tool_name"], "params": tool_decision.get("arguments", {})})
+                            self._emit(session_id, "observation", {"tool_name": tool_decision["tool_name"], "result_summary": result_summary})
+                            collected_info.append({"tool": tool_decision["tool_name"], "result": result_summary})
+                            # RAG动态更新
+                            try:
+                                self.knowledge_base.add_entry(
+                                    content=f"工具{tool_decision['tool_name']}查询结果: {result_summary[:500]}",
+                                    source=f"工具:{tool_decision['tool_name']}",
+                                    category="工具结果",
+                                    tags=[tool_decision["tool_name"], "动态知识"],
+                                )
+                            except Exception:
+                                pass
+        else:
+            # 无Planner分配，走ReAct循环但限制步数
+            final_response = self._react_loop(session_id, user_input, high_level_plan, rag_context, max_steps=6, long_mem_context=long_mem_context)
+            if final_response:
+                return self._finalize_run(session_id, user_input, final_response)
+
+        # Step 3: 生成草稿回答
+        draft_response = self._generate_draft_response(user_input, high_level_plan, collected_info, rag_context)
+        self._emit(session_id, "thought", {"content": f"[Workflow-Draft] 草稿已生成"})
+
+        # Step 4: Review（ReviewerAgent审核）
+        self._emit(session_id, "thought", {"content": "[ReviewerAgent] 正在审核结果..."})
+        conversation_history = self._build_conversation_history()
+        review = self.reviewer_agent.review_result(user_input, high_level_plan, collected_info, draft_response, conversation_history)
+
+        if review.get("review_result") == "needs_revision" and review.get("revised_response"):
+            final_response = review["revised_response"]
+            self._emit(session_id, "thought", {"content": f"[ReviewerAgent] 审核发现问题: {review.get('issues', [])}，已修正"})
+        else:
+            final_response = draft_response
+            self._emit(session_id, "thought", {"content": "[ReviewerAgent] 审核通过"})
+
+        self.status = "finished"
+        self._emit(session_id, "final", {"final_response": final_response, "plan": self._render_plan_with_status()})
+        self.long_memory.add(content=f"用户需求: {user_input}\n最终答复: {final_response}", tags=["travel", "final"])
+
+        return self._finalize_run(session_id, user_input, final_response)
+
+    # ── Autonomous模式: 原有ReAct自治循环 ──────────────────────────────────
+
+    def _run_autonomous(
+        self,
+        session_id: str,
+        user_input: str,
+        rag_context: str,
+        long_mem_context: str = "",
+    ) -> AgentResult:
+        """Autonomous模式：纯ReAct自治循环，适合开放探索"""
+        self._emit(session_id, "thought", {"content": "[Autonomous模式] 开始自治循环"})
+
+        if not self.persistent_plan_steps:
+            self._emit(session_id, "thought", {"content": "[Plan阶段] 正在生成初始宏观计划..."})
+            initial_plan = self._generate_initial_plan(user_input, [])
+            self.persistent_plan_steps = self._extract_plan_steps(initial_plan)
+            self.persistent_plan_status = {idx: "待处理" for idx in range(1, len(self.persistent_plan_steps) + 1)}
+            self._emit(session_id, "thought", {"content": f"[Plan阶段] 初始计划已生成:\n{self._render_plan_with_status()}"})
         else:
             self._emit(session_id, "thought", {"content": "[Plan阶段] 已存在历史计划，跳过重新制定。"})
 
         high_level_plan = self._render_plan_with_status()
         self.short_memory.add("plan", high_level_plan)
 
+        final_response = self._react_loop(session_id, user_input, high_level_plan, rag_context, long_mem_context=long_mem_context)
+
+        if not final_response:
+            final_response = "达到最大步数，已停止。你可以继续补充偏好，我会基于当前记忆继续规划。"
+            self.status = "finished"
+            self._emit(session_id, "final", {"final_response": final_response, "plan": self._render_plan_with_status()})
+
+        return self._finalize_run(session_id, user_input, final_response)
+
+    # ── Hybrid模式: Workflow框架 + 关键节点自治 ────────────────────────────
+
+    def _run_hybrid(
+        self,
+        session_id: str,
+        user_input: str,
+        rag_context: str,
+        planner_result: dict[str, Any],
+        long_mem_context: str = "",
+    ) -> AgentResult:
+        """Hybrid模式：先Workflow确定框架，关键节点用自治循环深入"""
+        self._emit(session_id, "thought", {"content": "[Hybrid模式] 开始混合执行"})
+
+        # Phase 1: Plan（PlannerAgent + 原有计划生成）
+        if not self.persistent_plan_steps:
+            self._emit(session_id, "thought", {"content": "[Hybrid-Plan] 正在生成计划..."})
+            initial_plan = self._generate_initial_plan(user_input, [])
+            self.persistent_plan_steps = self._extract_plan_steps(initial_plan)
+            self.persistent_plan_status = {idx: "待处理" for idx in range(1, len(self.persistent_plan_steps) + 1)}
+            self._emit(session_id, "thought", {"content": f"[Hybrid-Plan] 计划已生成:\n{self._render_plan_with_status()}"})
+        high_level_plan = self._render_plan_with_status()
+        self.short_memory.add("plan", high_level_plan)
+
+        # Phase 2: Execute（ReAct自治循环，但受Planner任务引导）
+        final_response = self._react_loop(session_id, user_input, high_level_plan, rag_context, long_mem_context=long_mem_context)
+
+        # Phase 3: Review（ReviewerAgent审核）
+        if final_response:
+            self._emit(session_id, "thought", {"content": "[ReviewerAgent] 正在审核最终结果..."})
+            collected_info = [
+                {"tool": ev["data"].get("tool_name", ""), "result": ev["data"].get("result_summary", "")}
+                for ev in self.trace if ev.get("event_type") == "observation"
+            ]
+            review = self.reviewer_agent.review_result(user_input, high_level_plan, collected_info, final_response, self._build_conversation_history())
+            if review.get("review_result") == "needs_revision" and review.get("revised_response"):
+                self._emit(session_id, "thought", {"content": f"[ReviewerAgent] 审核发现问题: {review.get('issues', [])}，已修正"})
+                final_response = review["revised_response"]
+            else:
+                self._emit(session_id, "thought", {"content": "[ReviewerAgent] 审核通过"})
+
+        if not final_response:
+            final_response = "达到最大步数，已停止。你可以继续补充偏好，我会基于当前记忆继续规划。"
+
+        self.status = "finished"
+        self._emit(session_id, "final", {"final_response": final_response, "plan": self._render_plan_with_status()})
+        self.long_memory.add(content=f"用户需求: {user_input}\n最终答复: {final_response}", tags=["travel", "final"])
+
+        return self._finalize_run(session_id, user_input, final_response)
+
+    # ── ReAct循环（被三种模式复用） ─────────────────────────────────────────
+
+    def _react_loop(
+        self,
+        session_id: str,
+        user_input: str,
+        high_level_plan: str,
+        rag_context: str,
+        max_steps: int | None = None,
+        long_mem_context: str = "",
+    ) -> str:
+        """ReAct自治循环，返回final_response或空字符串"""
+        steps = max_steps or self.settings.max_steps
         final_response = ""
 
-        # ====== Phase 2: Execute (ReAct 循环阶段) ======
-        for step in range(1, self.settings.max_steps + 1):
+        for step in range(1, steps + 1):
             self.status = "executing"
-            steps_remaining = self.settings.max_steps - step
+            steps_remaining = steps - step
             convergence_hint = ""
             if steps_remaining <= 2:
-                convergence_hint = (
-                    f"剩余步数仅 {steps_remaining}，请优先输出阶段性收敛结果。"
-                )
-                self._emit(
-                    session_id,
-                    "thought",
-                    {"content": f"[系统提醒] {convergence_hint}"},
-                )
+                convergence_hint = f"剩余步数仅 {steps_remaining}，请优先输出阶段性收敛结果。"
+                self._emit(session_id, "thought", {"content": f"[系统提醒] {convergence_hint}"})
+
             try:
                 decision = self._decide_next_action(
                     user_input=user_input,
                     step=step,
                     high_level_plan=high_level_plan,
-                    core_objective=self.persistent_core_objective,
+                    core_objective=self.working_memory.render(),
                     steps_remaining=steps_remaining,
                     convergence_hint=convergence_hint,
+                    rag_context=rag_context,
+                    long_mem_context=long_mem_context,
                 )
             except Exception as exc:
                 self.status = "finished"
-                err_msg = (
-                    "模型调用失败："
-                    f"{exc}\n"
-                    "请检查 .env 中 BASE_URL 是否是 OpenAI 兼容 API 地址（不是网页地址），"
-                    "并确认 API_KEY 与 MODEL_NAME 可用。"
-                )
+                err_msg = f"模型调用失败：{exc}\n请检查 .env 中 BASE_URL 是否是 OpenAI 兼容 API 地址（不是网页地址），并确认 API_KEY 与 MODEL_NAME 可用。"
                 self._emit(session_id, "error", {"message": err_msg})
                 final_response = "因模型接口配置异常，当前会话已停止。请修正 .env 后重试。"
-                self._emit(
-                    session_id,
-                    "final",
-                    {"final_response": final_response, "plan": high_level_plan},
-                )
+                self._emit(session_id, "final", {"final_response": final_response, "plan": high_level_plan})
                 if self.conversation_manager:
                     self.conversation_manager.write_record(
                         self.conversation_manager.get_active_id() or "",
                         {"role": "agent", "content": self._build_partial_response(final_response), "session_id": session_id, "status": "error"},
                     )
-                break
+                return final_response
 
             try:
                 thought = str(decision.get("thought", "")).strip()
@@ -235,8 +477,9 @@ class AutonomousTravelAgent:
 
                 objective_update = str(decision.get("objective_update", "")).strip()
                 if objective_update:
-                    self.persistent_core_objective = f"{self.persistent_core_objective}\n{objective_update}"
-                    self.short_memory.add("objective", f"追加目的: {objective_update}")
+                    # 将重要信息写入工作记忆
+                    self.working_memory.add_fact(objective_update)
+                    self.short_memory.add("objective", f"追加信息: {objective_update}")
 
                 action = decision.get("action")
                 if not isinstance(action, dict):
@@ -246,16 +489,10 @@ class AutonomousTravelAgent:
                 if action_type == "tool_call":
                     tool_name = str(action.get("tool_name", "")).strip()
                     arguments = action.get("arguments", {}) or {}
-
-                    tool_event = {
-                        "tool_name": tool_name,
-                        "params": arguments,
-                        "source_spec": "e:/se3/iteration2/agent工具调用需求文档.md",
-                    }
+                    tool_event = {"tool_name": tool_name, "params": arguments, "source_spec": "e:/se3/iteration2/agent工具调用需求文档.md"}
                     self._emit(session_id, "tool_call", tool_event)
                     self.short_memory.add("tool_call", json.dumps(tool_event, ensure_ascii=False))
 
-                    # 实际执行工具
                     target_tool = next((t for t in self.tools if t.name == tool_name), None)
                     if target_tool:
                         try:
@@ -266,12 +503,20 @@ class AutonomousTravelAgent:
                     else:
                         result_summary = f"未找到名为 {tool_name} 的工具"
 
-                    observation = {
-                        "tool_name": tool_name,
-                        "result_summary": result_summary,
-                    }
+                    observation = {"tool_name": tool_name, "result_summary": result_summary}
                     self._emit(session_id, "observation", observation)
                     self.short_memory.add("observation", observation["result_summary"])
+
+                    # RAG动态更新
+                    try:
+                        self.knowledge_base.add_entry(
+                            content=f"工具{tool_name}查询结果: {result_summary[:500]}",
+                            source=f"工具:{tool_name}",
+                            category="工具结果",
+                            tags=[tool_name, "动态知识"],
+                        )
+                    except Exception:
+                        pass
                     continue
 
                 if action_type == "final_answer":
@@ -279,24 +524,14 @@ class AutonomousTravelAgent:
                     if not final_response:
                         final_response = "已完成当前轮规划。"
                     self.status = "finished"
-                    self._emit(
-                        session_id,
-                        "final",
-                        {
-                            "final_response": final_response,
-                            "plan": self._render_plan_with_status(),
-                        },
-                    )
-                    self.long_memory.add(
-                        content=f"用户需求: {user_input}\n最终答复: {final_response}",
-                        tags=["travel", "final"],
-                    )
+                    self._emit(session_id, "final", {"final_response": final_response, "plan": self._render_plan_with_status()})
+                    self.long_memory.add(content=f"用户需求: {user_input}\n最终答复: {final_response}", tags=["travel", "final"])
                     if self.conversation_manager:
                         self.conversation_manager.write_record(
                             self.conversation_manager.get_active_id() or "",
                             {"role": "agent", "content": final_response, "session_id": session_id, "status": "final"},
                         )
-                    break
+                    return final_response
 
                 if action_type == "converge":
                     summary = str(action.get("summary", "")).strip()
@@ -304,77 +539,104 @@ class AutonomousTravelAgent:
                         summary = "已进行阶段性收敛，可继续补充约束进入下一轮规划。"
                     final_response = summary
                     self.status = "finished"
-                    self._emit(
-                        session_id,
-                        "final",
-                        {
-                            "final_response": final_response,
-                            "plan": self._render_plan_with_status(),
-                            "stage": "intermediate",
-                        },
-                    )
-                    self.long_memory.add(
-                        content=f"用户需求: {user_input}\n阶段性收敛: {final_response}",
-                        tags=["travel", "intermediate"],
-                    )
+                    self._emit(session_id, "final", {"final_response": final_response, "plan": self._render_plan_with_status(), "stage": "intermediate"})
+                    self.long_memory.add(content=f"用户需求: {user_input}\n阶段性收敛: {final_response}", tags=["travel", "intermediate"])
                     if self.conversation_manager:
                         self.conversation_manager.write_record(
                             self.conversation_manager.get_active_id() or "",
                             {"role": "agent", "content": final_response, "session_id": session_id, "status": "converge"},
                         )
-                    break
+                    return final_response
 
                 self.short_memory.add("reflect", "继续下一步决策")
             except Exception as exc:
                 self.status = "finished"
                 final_response = f"执行异常: {exc}"
                 self._emit(session_id, "error", {"message": final_response})
-                self._emit(
-                    session_id,
-                    "final",
-                    {"final_response": final_response, "plan": high_level_plan},
-                )
+                self._emit(session_id, "final", {"final_response": final_response, "plan": high_level_plan})
                 if self.conversation_manager:
                     self.conversation_manager.write_record(
                         self.conversation_manager.get_active_id() or "",
                         {"role": "agent", "content": self._build_partial_response(final_response), "session_id": session_id, "status": "error"},
                     )
-                break
+                return final_response
 
-        if self.status != "finished":
-            self.status = "finished"
-            final_response = (
-                "达到最大步数，已停止。你可以继续补充偏好，我会基于当前记忆继续规划。"
-            )
-            self._emit(
-                session_id,
-                "final",
-                {"final_response": final_response, "plan": self._render_plan_with_status()},
-            )
-            if self.conversation_manager:
-                self.conversation_manager.write_record(
-                    self.conversation_manager.get_active_id() or "",
-                    {"role": "agent", "content": self._build_partial_response(final_response), "session_id": session_id, "status": "max_steps"},
-                )
+        return ""  # 步数耗尽
 
-        # 强制记录本轮重要信息并累加到核心梗概，供下一轮提示词注入
+    # ── 辅助方法 ────────────────────────────────────────────────────────────
+
+    def _build_conversation_history(self) -> str:
+        """构建对话历史摘要，供ReviewerAgent等使用"""
+        parts = []
+        working_mem = self.working_memory.render()
+        if working_mem:
+            parts.append(working_mem)
+        for t in self.all_turn_records:
+            parts.append(f"第{t.get('turn', '?')}轮 用户: {t.get('user_input', '')} → 回答: {t.get('final_response', '')[:300]}")
+        return "\n".join(parts) if parts else ""
+
+    def _generate_draft_response(
+        self,
+        user_input: str,
+        plan: str,
+        collected_info: list[dict[str, Any]],
+        rag_context: str,
+    ) -> str:
+        """根据收集的信息生成草稿回答"""
+        system_prompt = (
+            "你是旅行规划师。根据用户需求、工作计划和收集到的信息，生成完整的旅行规划回答。\n"
+            "要求：\n"
+            "1. 必须标注信息来源出处，格式：[来源: xxx]\n"
+            "2. 行程安排要具体到每天\n"
+            "3. 预算要详细列出各项费用\n"
+            "4. 如果用户说'继续'，必须基于已有信息继续规划，不要重新提问\n"
+        )
+        user_prompt = {
+            "user_input": user_input,
+            "plan": plan,
+            "collected_info": collected_info,
+            "rag_context": rag_context,
+            "core_objective": self.working_memory.render(),
+            "all_turn_records_summary": [
+                {"turn": t.get("turn"), "user_input": t.get("user_input"), "final_response": t.get("final_response", "")[:200]}
+                for t in self.all_turn_records
+            ],
+        }
+        try:
+            completion = self._request_chat_completion(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(user_prompt, ensure_ascii=False)},
+                ],
+                temperature=0.3,
+            )
+            content = _extract_model_content(completion)
+            return content.strip() if content else "无法生成规划，请补充更多信息。"
+        except Exception as e:
+            return f"生成回答失败: {e}"
+
+    def _finalize_run(
+        self,
+        session_id: str,
+        user_input: str,
+        final_response: str,
+    ) -> AgentResult:
+        """统一的运行结束处理：记录trace、更新记忆、保存评估记录"""
         important = self._summarize_turn_important_info(user_input=user_input, final_response=final_response)
-        self.persistent_core_objective += f"\n【第{self.turn_index}轮重要信息】{important}"
+        self.working_memory.add_fact(f"第{self.turn_index}轮: {important}")
 
         # ====== 跨对话知识共享：提炼本轮可复用的用户偏好/约束并沉淀 ======
         self._extract_and_store_preferences(user_input=user_input, final_response=final_response)
 
         # ====== 运行结束后保存 trace 到 eval_records.jsonl ======
         self._save_eval_record(session_id, user_input, final_response, self.trace)
-        self.all_turn_records.append(
-            {
-                "turn": self.turn_index,
-                "session_id": session_id,
-                "user_input": user_input,
-                "trace": self.trace,
-                "final_response": final_response,
-            }
-        )
+        self.all_turn_records.append({
+            "turn": self.turn_index,
+            "session_id": session_id,
+            "user_input": user_input,
+            "trace": self.trace,
+            "final_response": final_response,
+        })
 
         return AgentResult(
             session_id=session_id,
@@ -442,6 +704,8 @@ class AutonomousTravelAgent:
         core_objective: str,
         steps_remaining: int,
         convergence_hint: str,
+        rag_context: str = "",
+        long_mem_context: str = "",
     ) -> dict[str, Any]:
         # 获取本次会话全部的历史记录（不加 limit）
         recent_short = self.short_memory.recent(limit=None)
@@ -453,18 +717,26 @@ class AutonomousTravelAgent:
         system_prompt = (
             "你是一个自治旅行规划 Agent，不是固定 workflow。\n"
             "你必须每一轮自主选择下一步行动：反思、调用工具、或输出最终答案。\n"
-            "你有短期记忆（recent_short）和跨轮完整记录（all_previous_turn_records），请在决策中利用它们。\n"
+            "你有三层记忆：\n"
+            "- 短期记忆（recent_short）：当前会话的即时事件\n"
+            "- 工作记忆（working_memory）：跨轮持久的关键信息（核心目标、已确认约束、已确认事实、待确认问题）\n"
+            "- 长期记忆（long_term_memory）：历史对话记录\n"
+            "请在决策中利用它们。\n"
             "【执行规则】：禁止重新制定计划。你只能在 plan_update 字段里给既有步骤增加状态标记（已完成/进行中）。\n"
-            "【强制上下文记录】：core_objective 记录了用户的初始需求和多轮以来的核心信息。为了防止遗忘，你必须在 objective_update 字段中提炼并记录本轮的重要信息/约束，系统会将其累加并在下轮强调。\n"
+            "【工作记忆更新】：你必须在 objective_update 字段中提炼本轮的重要信息/约束，系统会更新到工作记忆中。\n"
             "当信息暂不完整但已可交付阶段结果时，请使用 converge 动作主动收敛。\n"
             "当剩余步数很少时，优先收敛而不是继续发散探索。\n"
+            "【RAG知识增强】：如果下方提供了【检索到的外部知识】，你必须在回答中引用并标注出处来源。格式：在相关内容后标注 [来源: xxx]。\n"
             "请仅输出 JSON，不要 markdown，不要多余文字。"
         )
-        
+
+        # 渲染工作记忆
+        working_mem_text = self.working_memory.render()
+
         context_prompt = (
             "=========================================\n"
-            "【！！！极其重要的核心目的与上下文（绝对不能偏离）！！！】\n"
-            f"{core_objective}\n"
+            "【工作记忆（跨轮持久，绝对不能偏离）】\n"
+            f"{working_mem_text}\n"
             "=========================================\n"
             "【跨对话已知用户偏好（供参考，非本轮硬约束；与本次需求冲突时以本次为准）】\n"
             f"{json.dumps(self.shared_knowledge, ensure_ascii=False)}\n"
@@ -472,10 +744,23 @@ class AutonomousTravelAgent:
             "【当前的工作计划（只允许标注状态，禁止修改原始内容）】\n"
             f"{high_level_plan}\n"
             "=========================================\n"
-            "【之前轮次的完整记录（必须参考，不可忽略）】\n"
-            f"{json.dumps(self.all_turn_records, ensure_ascii=False)}\n"
-            "=========================================\n"
         )
+
+        # 注入长期记忆
+        if long_mem_context:
+            context_prompt += (
+                "【长期记忆（历史相关记录）】\n"
+                f"{long_mem_context}\n"
+                "=========================================\n"
+            )
+
+        # 注入 RAG 检索结果
+        if rag_context:
+            context_prompt += (
+                "【检索到的外部知识（必须标注出处）】\n"
+                f"{rag_context}\n"
+                "=========================================\n"
+            )
 
         user_prompt = {
             "step": step,
@@ -492,8 +777,8 @@ class AutonomousTravelAgent:
                     "type": "tool_call | final_answer | converge | reflect",
                     "tool_name": "string, when type=tool_call",
                     "arguments": "object, when type=tool_call",
-                    "final_answer": "string, when type=final_answer",
-                    "summary": "string, when type=converge",
+                    "final_answer": "string, when type=final_answer (必须标注知识来源出处)",
+                    "summary": "string, when type=converge (必须标注知识来源出处)",
                 },
             },
         }
@@ -517,7 +802,68 @@ class AutonomousTravelAgent:
         try:
             return _safe_json_loads(content)
         except json.JSONDecodeError:
-            # 兜底策略：保守地进入反思，避免中断会话。
+            # ── 重试机制：把错误输出回传给模型，要求重新格式化为JSON ──
+            retry_messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": context_prompt},
+                {"role": "user", "content": json.dumps(user_prompt, ensure_ascii=False)},
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": (
+                    "你上一次的输出不是合法JSON。请将你上面的想法重新格式化为严格的JSON，"
+                    "必须遵循output_schema。只输出JSON，不要任何其他文字。"
+                )},
+            ]
+            try:
+                retry_completion = self._request_chat_completion(
+                    messages=retry_messages,
+                    temperature=0.0,
+                )
+                retry_content = _extract_model_content(retry_completion) or "{}"
+                retry_result = _safe_json_loads(retry_content)
+                if isinstance(retry_result, dict) and retry_result.get("action"):
+                    return retry_result
+            except Exception:
+                pass
+
+            # ── 重试也失败，尝试从原始输出中提取意图 ──
+            import re
+            tool_call_match = re.search(r'"tool_name"\s*:\s*"(\w+)"', content)
+            if tool_call_match:
+                tool_name = tool_call_match.group(1)
+                args_match = re.search(r'"arguments"\s*:\s*(\{[^}]*\})', content)
+                arguments = {}
+                if args_match:
+                    try:
+                        arguments = json.loads(args_match.group(1))
+                    except json.JSONDecodeError:
+                        pass
+                return {
+                    "thought": f"从非标准输出中提取到工具调用: {tool_name}",
+                    "action": {"type": "tool_call", "tool_name": tool_name, "arguments": arguments},
+                }
+
+            # 检测是否包含规划内容，直接作为final_answer
+            if any(kw in content for kw in ["行程", "推荐", "建议", "天", "预算", "景点"]):
+                clean_content = re.sub(r'```[\s\S]*?```', '', content).strip()
+                if len(clean_content) > 50:
+                    return {
+                        "thought": "模型输出了非JSON但包含规划内容，提取为final_answer",
+                        "action": {"type": "final_answer", "final_answer": clean_content[:2000]},
+                    }
+
+            # 如果步数剩余<=3，基于已有信息强制收敛
+            if steps_remaining <= 3:
+                # 用core_objective中的信息生成有意义的收敛
+                summary = "基于当前已收集的信息进行阶段性总结。"
+                if core_objective:
+                    summary = f"基于当前信息进行阶段性总结。用户核心需求: {core_objective[:300]}"
+                return {
+                    "thought": f"模型输出不是合法JSON且步数有限，强制收敛。",
+                    "plan_update": high_level_plan,
+                    "action": {"type": "converge", "summary": summary},
+                }
+
+            # 兜底：reflect
             return {
                 "thought": f"模型输出不是合法 JSON，原始输出: {content[:200]}",
                 "plan_update": high_level_plan,

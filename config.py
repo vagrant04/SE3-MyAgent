@@ -14,6 +14,7 @@ class Settings:
     model_name: str
     max_steps: int
     long_term_memory_file: Path
+    knowledge_base_file: Path
 
 
 def _load_from_call_doc() -> dict[str, str]:
@@ -54,6 +55,9 @@ def load_settings() -> Settings:
     long_term_memory_file = Path(
         os.getenv("LONG_TERM_MEMORY_FILE", "./data/long_term_memory.jsonl").strip()
     )
+    knowledge_base_file = Path(
+        os.getenv("KNOWLEDGE_BASE_FILE", "./data/knowledge_base.jsonl").strip()
+    )
 
     if not base_url:
         raise ValueError("缺少 BASE_URL，请在 .env 中配置。")
@@ -63,6 +67,7 @@ def load_settings() -> Settings:
         raise ValueError("缺少 MODEL_NAME，请在 .env 中配置。")
 
     long_term_memory_file.parent.mkdir(parents=True, exist_ok=True)
+    knowledge_base_file.parent.mkdir(parents=True, exist_ok=True)
 
     return Settings(
         base_url=base_url,
@@ -70,4 +75,5 @@ def load_settings() -> Settings:
         model_name=model_name,
         max_steps=max_steps,
         long_term_memory_file=long_term_memory_file,
+        knowledge_base_file=knowledge_base_file,
     )

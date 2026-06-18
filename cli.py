@@ -8,6 +8,7 @@ import questionary
 from agent_core import AutonomousTravelAgent
 from config import load_settings
 from conversation import ConversationManager
+from knowledge import SharedKnowledgeBase
 
 
 def _print_event(event: dict) -> None:
@@ -29,8 +30,13 @@ def _print_event(event: dict) -> None:
         print(f"[错误] {json.dumps(data, ensure_ascii=False)}")
 
 
-def _create_agent(settings, conv_mgr):
-    return AutonomousTravelAgent(settings=settings, event_callback=_print_event, conversation_manager=conv_mgr)
+def _create_agent(settings, conv_mgr, knowledge_base):
+    return AutonomousTravelAgent(
+        settings=settings,
+        event_callback=_print_event,
+        conversation_manager=conv_mgr,
+        knowledge_base=knowledge_base,
+    )
 
 
 def main() -> None:
@@ -39,6 +45,7 @@ def main() -> None:
     print("输入旅行需求开始规划；输入 /help 查看更多命令。\n")
     settings = load_settings()
     conv_mgr = ConversationManager()
+    knowledge_base = SharedKnowledgeBase()
 
     # 自动恢复或创建对话
     active_id = conv_mgr.get_active_id()
@@ -55,7 +62,7 @@ def main() -> None:
         active_id = conv_mgr.create_conversation()
         print("已创建新对话")
 
-    agent = _create_agent(settings, conv_mgr)
+    agent = _create_agent(settings, conv_mgr, knowledge_base)
 
     while True:
         try:
@@ -77,11 +84,13 @@ def main() -> None:
             print("  /list    - 列出并切换对话（上下键选择）")
             print("  /delete  - 交互式删除对话")
             print("  /tool    - 管理工具（启用/禁用）")
-            print("  /skill   - 管理上传的技能（列出/上传/移除/创建）")
-            print("  /status  - 查看 Agent 内部状态")
-            print("  /quit    - 退出")
+        # --- 下面手动保留双方增加的代码 ---
+            print(" /skill      - 管理上传的技能（列出/上传/移除/创建）")
+            print(" /knowledge  - 管理跨对话共享知识（查看/搜索/删除/清空）")
+            print(" /status     - 查看 Agent 内部状态")
+            print(" /quit       - 退出")
             continue
-
+        
         if user_text == "/tool":
             all_names = [t.name for t in agent.tools]
             checks = [questionary.Choice(name, checked=(name in agent.enabled_tools)) for name in all_names]
@@ -173,9 +182,62 @@ def main() -> None:
             print(json.dumps(agent.get_status(), ensure_ascii=False, indent=2))
             continue
 
+        if user_text == "/knowledge":
+            action = questionary.select(
+                "跨对话共享知识管理:",
+                choices=[
+                    questionary.Choice("查看全部", value="list"),
+                    questionary.Choice("搜索", value="search"),
+                    questionary.Choice("删除某条", value="delete"),
+                    questionary.Choice("清空全部", value="clear"),
+                    questionary.Choice("返回", value="back"),
+                ],
+            ).ask()
+            if not action or action == "back":
+                continue
+            if action == "list":
+                items = knowledge_base.list_all()
+                if not items:
+                    print("暂无共享知识")
+                else:
+                    for i, it in enumerate(items, 1):
+                        print(f"{i}. {it.get('content', '')}  (tags={it.get('tags', [])})")
+                continue
+            if action == "search":
+                query = input("搜索关键词> ").strip()
+                if not query:
+                    continue
+                hits = knowledge_base.search(query, top_k=5)
+                if not hits:
+                    print("无相关知识")
+                else:
+                    for i, it in enumerate(hits, 1):
+                        print(f"{i}. {it.get('content', '')}")
+                continue
+            if action == "delete":
+                items = knowledge_base.list_all()
+                if not items:
+                    print("暂无可删除的知识")
+                    continue
+                choices = [questionary.Choice(it.get("content", ""), value=it.get("content", "")) for it in items]
+                target = questionary.select("选择要删除的知识:", choices=choices).ask()
+                if not target:
+                    continue
+                if knowledge_base.delete(target):
+                    print("已删除")
+                else:
+                    print("删除失败")
+                continue
+            if action == "clear":
+                if questionary.confirm("确认清空全部共享知识？").ask():
+                    knowledge_base.clear()
+                    print("已清空")
+                continue
+            continue
+
         if user_text == "/new":
             active_id = conv_mgr.create_conversation()
-            agent = _create_agent(settings, conv_mgr)
+            agent = _create_agent(settings, conv_mgr, knowledge_base)
             os.system("clear")
             print(f"已新建对话")
             continue
@@ -198,7 +260,7 @@ def main() -> None:
             if not selected or selected == active:
                 continue
             conv_mgr.set_active(selected)
-            agent = _create_agent(settings, conv_mgr)
+            agent = _create_agent(settings, conv_mgr, knowledge_base)
             os.system("clear")
             print(f"已切换到: {conv_mgr.get_active_title()}")
             records = conv_mgr.get_records(selected)
@@ -245,7 +307,7 @@ def main() -> None:
             else:
                 conv_mgr.create_conversation()
                 is_new = True
-            agent = _create_agent(settings, conv_mgr)
+            agent = _create_agent(settings, conv_mgr, knowledge_base)
             os.system("clear")
             records = conv_mgr.get_records(conv_mgr.get_active_id() or "")
             if is_new:

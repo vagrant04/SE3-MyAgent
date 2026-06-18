@@ -85,10 +85,10 @@ def main() -> None:
             print("  /delete  - 交互式删除对话")
             print("  /tool    - 管理工具（启用/禁用）")
         # --- 下面手动保留双方增加的代码 ---
-            print(" /skill      - 管理上传的技能（列出/上传/移除/创建）")
-            print(" /knowledge  - 管理跨对话共享知识（查看/搜索/删除/清空）")
-            print(" /status     - 查看 Agent 内部状态")
-            print(" /quit       - 退出")
+            print("  /skill      - 管理上传的技能（列出/上传/移除/创建）")
+            print("  /knowledge  - 管理跨对话共享知识（查看/搜索/删除/清空）")
+            print("  /status     - 查看 Agent 内部状态")
+            print("  /quit       - 退出")
             continue
         
         if user_text == "/tool":

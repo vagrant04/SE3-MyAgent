@@ -106,9 +106,11 @@ class AutonomousTravelAgent:
         self.short_memory = ShortTermMemory(window_size=20, _settings=settings)
         self.long_memory = LongTermMemory(settings.long_term_memory_file)
         self.working_memory = WorkingMemory()
-        self.knowledge_base = KnowledgeBase(settings.knowledge_base_file)
-        self.conversation_manager = conversation_manager
+        # RAG知识库（外部知识检索+动态更新）
+        self.rag_kb = KnowledgeBase(settings.knowledge_base_file)
+        # 跨对话共享知识库（用户偏好沉淀）
         self.knowledge_base = knowledge_base or SharedKnowledgeBase()
+        self.conversation_manager = conversation_manager
         self.shared_knowledge: list[str] = []
         self.event_callback = event_callback
         self.trace: list[dict[str, Any]] = []
@@ -134,7 +136,7 @@ class AutonomousTravelAgent:
             "turn_index": self.turn_index,
             "has_plan": bool(self.persistent_plan_steps),
             "execution_mode": self.execution_mode,
-            "knowledge_base": self.knowledge_base.stats(),
+            "knowledge_base": self.rag_kb.stats(),
         }
 
     def reload_tools(self) -> list[str]:
@@ -179,7 +181,7 @@ class AutonomousTravelAgent:
         self.short_memory.add("user_input", user_input)
 
         # ====== RAG: 检索外部知识库 ======
-        rag_results = self.knowledge_base.search(query=user_input, top_k=5)
+        rag_results = self.rag_kb.search(query=user_input, top_k=5)
         rag_context = ""
         if rag_results:
             rag_parts = []
@@ -307,7 +309,7 @@ class AutonomousTravelAgent:
                             collected_info.append({"tool": tool_decision["tool_name"], "result": result_summary})
                             # RAG动态更新
                             try:
-                                self.knowledge_base.add_entry(
+                                self.rag_kb.add_entry(
                                     content=f"工具{tool_decision['tool_name']}查询结果: {result_summary[:500]}",
                                     source=f"工具:{tool_decision['tool_name']}",
                                     category="工具结果",
@@ -470,6 +472,7 @@ class AutonomousTravelAgent:
                         self.conversation_manager.get_active_id() or "",
                         {"role": "agent", "content": self._build_partial_response(final_response), "session_id": session_id, "status": "error"},
                     )
+                self._save_eval_record(session_id, user_input, final_response, self.trace)
                 return final_response
 
             try:
@@ -518,7 +521,7 @@ class AutonomousTravelAgent:
 
                     # RAG动态更新
                     try:
-                        self.knowledge_base.add_entry(
+                        self.rag_kb.add_entry(
                             content=f"工具{tool_name}查询结果: {result_summary[:500]}",
                             source=f"工具:{tool_name}",
                             category="工具结果",
@@ -568,8 +571,11 @@ class AutonomousTravelAgent:
                         self.conversation_manager.get_active_id() or "",
                         {"role": "agent", "content": self._build_partial_response(final_response), "session_id": session_id, "status": "error"},
                     )
+                self._save_eval_record(session_id, user_input, final_response, self.trace)
                 return final_response
 
+        # 步数耗尽，保存记录后返回空字符串（由调用方处理）
+        self._save_eval_record(session_id, user_input, "", self.trace)
         return ""  # 步数耗尽
 
     # ── 辅助方法 ────────────────────────────────────────────────────────────

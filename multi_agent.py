@@ -179,11 +179,19 @@ class PlannerAgent(SubAgent):
         user_input: str,
         rag_context: str = "",
         history_context: str = "",
+        allowed_tool_names: set[str] | None = None,
     ) -> dict[str, Any]:
-        """分析用户需求，生成结构化任务分配"""
+        """分析用户需求，生成结构化任务分配
+
+        allowed_tool_names: 若给定，则只展示这些已启用的工具给 Planner；None 表示全部
+        """
         # 注入真实工具名和描述，防止LLM编造工具名
+        visible_tools = [
+            t for t in self.tools
+            if allowed_tool_names is None or t.name in allowed_tool_names
+        ]
         tool_list = "\n".join(
-            f"- {t.name}: {t.description}" for t in self.tools
+            f"- {t.name}: {t.description}" for t in visible_tools
         )
         system_prompt = (
             "你是旅行规划团队的 Planner。你的职责是：\n"
@@ -257,8 +265,21 @@ class ToolAgent(SubAgent):
         super().__init__(settings, "tool_agent")
         self.tools = get_all_tools()
 
-    def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """执行指定工具"""
+    def execute_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        allowed_tool_names: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """执行指定工具
+
+        allowed_tool_names: 若给定，禁用工具会被直接拒绝
+        """
+        if allowed_tool_names is not None and tool_name not in allowed_tool_names:
+            return {
+                "status": "error",
+                "error": f"工具 {tool_name} 已被用户禁用，无法调用",
+            }
         target_tool = next((t for t in self.tools if t.name == tool_name), None)
         if not target_tool:
             return {"status": "error", "error": f"未找到名为 {tool_name} 的工具"}

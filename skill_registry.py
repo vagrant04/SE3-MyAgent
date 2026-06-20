@@ -571,3 +571,98 @@ class SkillRegistry:
             "dir": skill_dir,
             "error": None,
         }
+
+    # ── 从 LLM 生成内容创建 ───────────────────────────────────────────
+
+    def create_skill_from_content(
+        self,
+        skill_dir: str,
+        skill_name: str,
+        description: str,
+        triggers: list[str],
+        priority: int,
+        tool_preferences: dict[str, int] | None = None,
+        domain_knowledge: str = "",
+        system_prompt: str = "",
+    ) -> dict[str, Any]:
+        """
+        直接从已生成的内容创建 Skill 包，无需交互式问答。
+        供 /newskill 命令和 LLM 调用。
+
+        返回: {"status": "success"|"error", "skill_name": ..., "dir": ..., "error": ...}
+        """
+        target_dir = self.skills_dir / skill_dir
+        if target_dir.exists():
+            return {
+                "status": "error",
+                "skill_name": skill_name,
+                "dir": skill_dir,
+                "error": f"目录 skills/{skill_dir}/ 已存在，请换一个名字",
+            }
+
+        try:
+            target_dir.mkdir(parents=True, exist_ok=False)
+
+            # manifest
+            manifest = {
+                "name": skill_name,
+                "version": "1.0.0",
+                "author": "llm-generated",
+                "description": description,
+                "triggers": triggers,
+                "priority": priority,
+                "tool_preferences": tool_preferences or {},
+            }
+            (target_dir / "skill_manifest.json").write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+            # __init__.py
+            class_name = self._classify_name(skill_dir)
+            (target_dir / "__init__.py").write_text(
+                f'"""Skill: {description}"""\n'
+                f"from skill_core import FileBasedSkill\n\n\n"
+                f"class {class_name}(FileBasedSkill):\n"
+                f'    skill_dir = "{skill_dir}"\n',
+                encoding="utf-8",
+            )
+
+            # domain_knowledge.md
+            if domain_knowledge.strip():
+                (target_dir / "domain_knowledge.md").write_text(
+                    domain_knowledge.strip(), encoding="utf-8",
+                )
+
+            # system_prompt.md
+            if system_prompt.strip():
+                (target_dir / "system_prompt.md").write_text(
+                    system_prompt.strip(), encoding="utf-8",
+                )
+
+        except OSError as e:
+            return {
+                "status": "error",
+                "skill_name": skill_name,
+                "dir": skill_dir,
+                "error": f"创建文件失败: {e}",
+            }
+
+        # 验证并加载
+        try:
+            self.load_skill_package(target_dir)
+            self.load_all()
+        except SkillLoadError as e:
+            return {
+                "status": "error",
+                "skill_name": skill_name,
+                "dir": skill_dir,
+                "error": f"加载失败: {e}。文件保留在 skills/{skill_dir}/",
+            }
+
+        return {
+            "status": "success",
+            "skill_name": skill_name,
+            "dir": skill_dir,
+            "error": None,
+        }

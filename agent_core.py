@@ -11,11 +11,13 @@ import httpx
 
 from config import Settings
 from conversation import ConversationManager
+from knowledge import SharedKnowledgeBase
 from knowledge_base import KnowledgeBase
 from memory import LongTermMemory, ShortTermMemory, WorkingMemory
 from multi_agent import ExecutionMode, PlannerAgent, ReviewerAgent, ToolAgent
 from skill_registry import SkillRegistry
-from tools import get_all_tools
+from tool_registry import get_tool_registry
+from tools import get_all_tools, get_builtin_tool_names
 
 
 def _utc_now() -> str:
@@ -103,7 +105,9 @@ class AutonomousTravelAgent:
     ) -> None:
         self.settings = settings
         self.tools = get_all_tools()
-        self.enabled_tools: set[str] = {t.name for t in self.tools}
+        # 从持久化注册表恢复"禁用"名单（过滤掉非内置的脏数据），未禁用的全部启用
+        disabled = get_tool_registry().get_disabled_builtin(valid_names=get_builtin_tool_names())
+        self.enabled_tools: set[str] = {t.name for t in self.tools if t.name not in disabled}
         self.short_memory = ShortTermMemory(window_size=20, _settings=settings)
         self.long_memory = LongTermMemory(settings.long_term_memory_file)
         self.working_memory = WorkingMemory()
@@ -146,7 +150,7 @@ class AutonomousTravelAgent:
     def reload_tools(self) -> list[str]:
         """
         重新加载所有工具（包括用户上传的动态技能 + 组合式Skill工具），
-        刷新 enabled_tools 集合。返回当前工具名称列表。
+        刷新 enabled_tools 集合时保留已持久化的禁用状态。返回当前工具名称列表。
         """
         self.tools = get_all_tools()
         # 合并激活 Skill 提供的自定义工具（去重）
@@ -156,7 +160,9 @@ class AutonomousTravelAgent:
             if st.name not in existing_names:
                 self.tools.append(st)
                 existing_names.add(st.name)
-        self.enabled_tools = {t.name for t in self.tools}
+        # 应用持久化的禁用状态
+        disabled = get_tool_registry().get_disabled_builtin(valid_names=get_builtin_tool_names())
+        self.enabled_tools = {t.name for t in self.tools if t.name not in disabled}
         return [t.name for t in self.tools]
 
     def run(self, user_input: str) -> AgentResult:
@@ -179,16 +185,19 @@ class AutonomousTravelAgent:
                 {"content": f"[Skill激活] 已自动激活技能: {', '.join(activated_skills)}"},
             )
 
-        # ====== 跨对话知识共享：按相关性检索已沉淀的用户偏好/约束 ======
+        # ====== 跨对话知识共享：全量注入已沉淀的用户偏好/约束 ======
+        # 库容量由后台压缩任务维持在较小规模（默认 <= 10 条），故无需做相关性筛选；
+        # 实测发现按 query 做相关性检索几乎总是 miss（参见 knowledge.py 设计说明）。
         self.shared_knowledge = [
             str(item.get("content", ""))
-            for item in self.knowledge_base.search(user_input, top_k=3)
+            for item in self.knowledge_base.list_all()
+            if str(item.get("content", "")).strip()
         ]
         if self.shared_knowledge:
             self._emit(
                 session_id,
                 "thought",
-                {"content": "[跨对话知识] 已注入相关用户偏好:\n- " + "\n- ".join(self.shared_knowledge)},
+                {"content": "[跨对话知识] 已注入全部用户偏好:\n- " + "\n- ".join(self.shared_knowledge)},
             )
 
         # ====== 跨轮持久核心目标（只增不减） ======
@@ -236,7 +245,10 @@ class AutonomousTravelAgent:
                 for t in self.all_turn_records:
                     prev_summaries.append(f"第{t.get('turn', '?')}轮 用户: {t.get('user_input', '')} → 回答: {t.get('final_response', '')[:200]}")
                 history_context = "之前对话摘要:\n" + "\n".join(prev_summaries)
-            planner_result = self.planner_agent.analyze_and_plan(user_input, rag_context, history_context)
+            planner_result = self.planner_agent.analyze_and_plan(
+                user_input, rag_context, history_context,
+                allowed_tool_names=self.enabled_tools,
+            )
             if planner_result.get("plan_steps"):
                 self._emit(
                     session_id,
@@ -297,17 +309,19 @@ class AutonomousTravelAgent:
         plan_steps_from_planner = planner_result.get("plan_steps", [])
 
         if plan_steps_from_planner:
-            # 获取所有真实工具名
-            real_tool_names = {t.name for t in self.tools}
+            # 只允许选用"已启用"的工具，禁用工具不参与Workflow分配
+            real_tool_names = {t.name for t in self.tools if t.name in self.enabled_tools}
             # 使用PlannerAgent分配的任务
             for ps in plan_steps_from_planner:
                 if ps.get("agent") == "tool_agent" and ps.get("tools_needed"):
-                    # 过滤掉不存在的工具名
+                    # 过滤掉不存在或已禁用的工具名
                     valid_tools = [tn for tn in ps["tools_needed"] if tn in real_tool_names]
                     if not valid_tools:
-                        # Planner给了错误工具名，尝试模糊匹配
+                        # Planner给了错误工具名，尝试模糊匹配（仍限定在启用工具内）
                         for tn in ps["tools_needed"]:
                             for real_t in self.tools:
+                                if real_t.name not in self.enabled_tools:
+                                    continue
                                 if tn in real_t.name or real_t.name in tn:
                                     valid_tools.append(real_t.name)
                                     break
@@ -322,7 +336,11 @@ class AutonomousTravelAgent:
                         if not isinstance(tool_decision, dict):
                             tool_decision = {}
                         if tool_decision.get("tool_name"):
-                            tool_result = self.tool_agent.execute_tool(tool_decision["tool_name"], tool_decision.get("arguments", {}))
+                            tool_result = self.tool_agent.execute_tool(
+                                tool_decision["tool_name"],
+                                tool_decision.get("arguments", {}),
+                                allowed_tool_names=self.enabled_tools,
+                            )
                             result_summary = json.dumps(tool_result, ensure_ascii=False)
                             self._emit(session_id, "tool_call", {"tool_name": tool_decision["tool_name"], "params": tool_decision.get("arguments", {})})
                             self._emit(session_id, "observation", {"tool_name": tool_decision["tool_name"], "result_summary": result_summary})
@@ -526,14 +544,20 @@ class AutonomousTravelAgent:
                     self.short_memory.add("tool_call", json.dumps(tool_event, ensure_ascii=False))
 
                     target_tool = next((t for t in self.tools if t.name == tool_name), None)
-                    if target_tool:
+                    if target_tool is None:
+                        result_summary = f"未找到名为 {tool_name} 的工具"
+                    elif tool_name not in self.enabled_tools:
+                        # 已禁用：拒绝执行，回写一条 observation 让模型知道
+                        result_summary = (
+                            f"工具 {tool_name} 已被用户禁用，无法调用。"
+                            f"请改用其他启用的工具或直接基于已有信息回答。"
+                        )
+                    else:
                         try:
                             tool_result = target_tool.execute(**arguments)
                             result_summary = json.dumps(tool_result, ensure_ascii=False)
                         except Exception as e:
                             result_summary = f"工具执行异常: {e}"
-                    else:
-                        result_summary = f"未找到名为 {tool_name} 的工具"
 
                     observation = {"tool_name": tool_name, "result_summary": result_summary}
                     self._emit(session_id, "observation", observation)
@@ -684,12 +708,16 @@ class AutonomousTravelAgent:
         system_prompt = (
             "你是一个旅行规划 Planner。你的任务是根据用户的需求和相关记忆，"
             "制定解决该问题的【工作步骤大纲】（即你将如何一步步完成这个规划），而不是直接生成最终的旅游行程。\n"
-            "例如，你的步骤应该类似：\n"
-            "1. 澄清用户的具体出行天数和预算需求\n"
-            "2. 查询目标城市的必去景点和最新天气\n"
-            "3. 估算交通和住宿成本\n"
-            "4. 拟定每日的具体行程安排并汇总输出\n\n"
-            "请以清晰的编号列表形式输出这个解决过程的计划，不需要调用工具。"
+            "示例步骤：\n"
+            "- 澄清用户的具体出行天数和预算需求\n"
+            "- 查询目标城市的必去景点和最新天气\n"
+            "- 估算交通和住宿成本\n"
+            "- 拟定每日的具体行程安排并汇总输出\n\n"
+            "【输出格式硬约束】\n"
+            "只输出 JSON，不要 markdown，不要表情，不要任何解释或额外文字。\n"
+            "Schema: {\"steps\": [\"步骤1的简短描述\", \"步骤2的简短描述\", ...]}\n"
+            "每个 step 必须是单行短句（不超过 40 字），不要使用编号前缀，不要使用列表符号。\n"
+            "如果用户输入不是规划请求（例如只是设置偏好、打招呼、闲聊），返回 {\"steps\": []}。"
         )
         user_prompt = {
             "goal": user_input,
@@ -742,13 +770,30 @@ class AutonomousTravelAgent:
         rag_context: str = "",
         long_mem_context: str = "",
     ) -> dict[str, Any]:
-        # 获取本次会话全部的历史记录（不加 limit）
-        recent_short = self.short_memory.recent(limit=None)
+        # 短期记忆做滑动窗口截断，避免线性增长 + 帮助前缀缓存
+        recent_short = self.short_memory.recent(limit=20)
         tool_docs = [
             {"name": t.name, "description": t.description, "parameters": t.parameters}
             for t in self.tools if t.name in self.enabled_tools
         ]
 
+        # 输出 schema 是会话内稳定的常量，提到 system_prompt 里以最大化前缀缓存命中
+        output_schema = {
+            "thought": "string",
+            "plan_update": "string, 仅允许写状态标记，例如: 1:已完成;2:进行中",
+            "objective_update": "string, 强制总结本轮获得的重要信息/新约束，以累加到核心上下文中",
+            "action": {
+                "type": "tool_call | final_answer | converge | reflect",
+                "tool_name": "string, when type=tool_call",
+                "arguments": "object, when type=tool_call",
+                "final_answer": "string, when type=final_answer (必须标注知识来源出处)",
+                "summary": "string, when type=converge (必须标注知识来源出处)",
+            },
+        }
+
+        # ── system prompt: 全部为会话内稳定内容，最大化 LLM 服务端前缀缓存命中 ──
+        # 命中前缀缓存可让 token 成本降到约 1/10、首 token 延迟降 50%+。
+        # 关键约束：本段任何字段都不要塞 step/steps_remaining 等每步变化的值。
         system_prompt = (
             "你是一个自治旅行规划 Agent，不是固定 workflow。\n"
             "你必须每一轮自主选择下一步行动：反思、调用工具、或输出最终答案。\n"
@@ -762,7 +807,11 @@ class AutonomousTravelAgent:
             "当信息暂不完整但已可交付阶段结果时，请使用 converge 动作主动收敛。\n"
             "当剩余步数很少时，优先收敛而不是继续发散探索。\n"
             "【RAG知识增强】：如果下方提供了【检索到的外部知识】，你必须在回答中引用并标注出处来源。格式：在相关内容后标注 [来源: xxx]。\n"
-            "请仅输出 JSON，不要 markdown，不要多余文字。"
+            "请仅输出 JSON，不要 markdown，不要多余文字。\n\n"
+            "【可用工具列表】\n"
+            f"{json.dumps(tool_docs, ensure_ascii=False, indent=2)}\n\n"
+            "【输出格式 (output_schema)】\n"
+            f"{json.dumps(output_schema, ensure_ascii=False, indent=2)}"
         )
 
         # ====== 注入激活 Skill 的系统提示片段 ======
@@ -811,25 +860,14 @@ class AutonomousTravelAgent:
                 "=========================================\n"
             )
 
+        # user 消息：只含真正每步变化的动态字段；
+        # available_tools / output_schema 已上移到 system_prompt 以利前缀缓存。
         user_prompt = {
             "step": step,
             "steps_remaining": steps_remaining,
             "convergence_hint": convergence_hint,
             "goal": user_input,
             "recent_short": recent_short,
-            "available_tools": tool_docs,
-            "output_schema": {
-                "thought": "string",
-                "plan_update": "string, 仅允许写状态标记，例如: 1:已完成;2:进行中",
-                "objective_update": "string, 强制总结本轮获得的重要信息/新约束，以累加到核心上下文中",
-                "action": {
-                    "type": "tool_call | final_answer | converge | reflect",
-                    "tool_name": "string, when type=tool_call",
-                    "arguments": "object, when type=tool_call",
-                    "final_answer": "string, when type=final_answer (必须标注知识来源出处)",
-                    "summary": "string, when type=converge (必须标注知识来源出处)",
-                },
-            },
         }
 
         completion = self._request_chat_completion(
@@ -944,7 +982,8 @@ class AutonomousTravelAgent:
             "model": self.settings.model_name,
             "messages": messages,
             "temperature": temperature,
-            "tools": [t.to_openai_function() for t in self.tools]
+            # 只把启用的工具透传给 LLM，禁用工具不应出现在 function calling 协议中
+            "tools": [t.to_openai_function() for t in self.tools if t.name in self.enabled_tools],
         }
 
         with httpx.Client(timeout=60.0) as client:
@@ -990,17 +1029,69 @@ class AutonomousTravelAgent:
         return "\n".join(parts)
 
     def _extract_plan_steps(self, plan_text: str) -> list[str]:
+        """
+        从 _generate_initial_plan 的返回中提取步骤列表。
+
+        优先按 JSON {"steps": [...]} 解析（新版 prompt 的输出格式）；
+        若 JSON 解析失败则回退到旧版"按编号开头切行"启发式（兼容旧路径）。
+        过滤明显非步骤的噪声行（markdown 表格、分隔线、开场白等）。
+        """
+        text = (plan_text or "").strip()
+        if not text:
+            return ["澄清需求", "查询信息", "形成行程", "收敛输出"]
+
+        # ── 路径 1: JSON 解析（首选）──────────────────────────────────────
+        try:
+            data = _safe_json_loads(text)
+            if isinstance(data, dict):
+                raw_steps = data.get("steps", [])
+                if isinstance(raw_steps, list):
+                    cleaned = [
+                        re.sub(r"^\s*\d+[\.、\)]\s*", "", str(s).strip())
+                        for s in raw_steps
+                        if str(s).strip()
+                    ]
+                    cleaned = [c for c in cleaned if c]
+                    if cleaned:
+                        return cleaned
+                    # steps 为空数组：表明 LLM 判断这不是规划请求
+                    return []
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+        # ── 路径 2: 旧版编号列表回退（含噪声过滤）──────────────────────────
+        # 跳过明显的 markdown / 自然语言噪声
+        skip_patterns = (
+            r"^[-=*_]{3,}$",        # 分隔线 ---、===、***
+            r"^#+\s",               # markdown 标题
+            r"^\|.*\|$",            # 表格行
+            r"^>",                  # 引用块
+            r"^```",                # 代码块围栏
+        )
+        skip_re = re.compile("|".join(skip_patterns))
+
         steps: list[str] = []
-        for line in plan_text.splitlines():
-            text = line.strip()
-            if not text:
+        for line in text.splitlines():
+            line_stripped = line.strip()
+            if not line_stripped:
                 continue
-            if re.match(r"^\d+[\.、\)]\s*", text):
-                text = re.sub(r"^\d+[\.、\)]\s*", "", text)
-                steps.append(text)
-        if not steps:
-            steps = [line.strip() for line in plan_text.splitlines() if line.strip()]
-        return steps or ["澄清需求", "查询信息", "形成行程", "收敛输出"]
+            if skip_re.match(line_stripped):
+                continue
+            # 必须以编号开头才认为是步骤
+            if re.match(r"^\d+[\.、\)]\s*", line_stripped):
+                content = re.sub(r"^\d+[\.、\)]\s*", "", line_stripped)
+                # 步骤内容过短或仍是分隔线/markdown 则跳过
+                if len(content) < 2:
+                    continue
+                if skip_re.match(content):
+                    continue
+                steps.append(content)
+
+        if steps:
+            return steps
+
+        # ── 路径 3: 兜底默认计划 ─────────────────────────────────────────
+        return ["澄清需求", "查询信息", "形成行程", "收敛输出"]
 
     def _render_plan_with_status(self) -> str:
         lines = []
@@ -1081,4 +1172,16 @@ class AutonomousTravelAgent:
                     tags=["preference"],
                     source_conversation_id=source_id,
                 )
+
+        # 写入后检查容量；如超阈值，后台异步触发压缩
+        triggered = self.knowledge_base.maybe_trigger_compact_async(
+            llm_caller=self._request_chat_completion,
+        )
+        if triggered:
+            # 不阻塞主流程，只通过 trace 告知一下
+            self._emit(
+                self.last_session_id or "",
+                "thought",
+                {"content": "[共享知识] 已达压缩阈值，后台正在合并去重..."},
+            )
 

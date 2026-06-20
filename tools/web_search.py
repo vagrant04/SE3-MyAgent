@@ -2,16 +2,17 @@
 WebSearchTool — 通用网络搜索工具
 
 支持多种搜索后端（通过 WEB_SEARCH_PROVIDER 环境变量切换）:
-- bing: Bing Search API（Azure），国内可直连，免费 1000次/月，推荐中国大陆用户
-- searxng: 公网 SearXNG 实例聚合搜索，免费无 Key（需代理或自建实例）
+- bing_web: 直接抓取 Bing 网页搜索结果，无需 Key 零注册，国内可直连，默认方案
+- bing: Bing Search API（Azure），高质量，需 API Key
 - duckduckgo: DuckDuckGo 搜索，免费无 API Key（需代理）
 - brave: Brave Search API，$5/月免费额度
 - serper: Serper.dev API，Google 搜索结果
+- searxng: 公网 SearXNG 实例聚合搜索，免费无 Key（需代理或自建实例）
 - mock: 返回模拟数据，用于开发和测试
 
 配置项 (在 .env 中):
-  WEB_SEARCH_PROVIDER=bing           # 搜索服务商
-  BING_SEARCH_KEY=                  # Bing Search API Key (Azure)
+  WEB_SEARCH_PROVIDER=bing_web       # 搜索服务商
+  BING_SEARCH_KEY=                  # Bing Search API Key（使用 bing provider 时才需要）
   SEARXNG_INSTANCE=                 # 自定义 SearXNG 实例地址（可选）
   BRAVE_SEARCH_KEY=                 # Brave Search API Key
   SERPER_KEY=                       # Serper.dev API Key
@@ -19,6 +20,7 @@ WebSearchTool — 通用网络搜索工具
 
 from __future__ import annotations
 
+import html as _html
 import os
 from typing import Any
 
@@ -32,7 +34,7 @@ class WebSearchTool(BaseTool):
 
     def __init__(self) -> None:
         self._mock = os.getenv("MOCK_MODE", "false").lower() == "true"
-        self._provider = os.getenv("WEB_SEARCH_PROVIDER", "bing").lower()
+        self._provider = os.getenv("WEB_SEARCH_PROVIDER", "bing_web").lower()
         self._searxng_instance = os.getenv("SEARXNG_INSTANCE", "").strip()
         if self._mock:
             self._provider = "mock"
@@ -83,7 +85,9 @@ class WebSearchTool(BaseTool):
 
         count = max(1, min(count, 10))
 
-        if self._provider == "bing":
+        if self._provider == "bing_web":
+            return self._search_bing_web(query, count)
+        elif self._provider == "bing":
             return self._search_bing(query, count)
         elif self._provider == "searxng":
             return self._search_searxng(query, count)
@@ -100,6 +104,161 @@ class WebSearchTool(BaseTool):
                 "UNKNOWN_PROVIDER",
                 f"未知的搜索服务商: {self._provider}。可选: searxng, duckduckgo, brave, serper, mock",
             )
+
+    # ── Bing Web 抓取（零 Key、零注册） ─────────────────────────────────
+
+    def _search_bing_web(self, query: str, count: int) -> dict[str, Any]:
+        """
+        直接抓取 Bing 网页搜索结果页 HTML，解析出标题+链接+摘要。
+        不需要 API Key，不需要注册，国内可直连。
+        """
+        import re
+
+        # 判断查询语言：英文/ASCII 用 en-US，中文用 zh-CN
+        ascii_chars = sum(1 for c in query if ord(c) < 128)
+        is_english_query = ascii_chars / max(len(query), 1) > 0.7
+        mkt = "en-US" if is_english_query else "zh-CN"
+
+        try:
+            resp = httpx.get(
+                "https://www.bing.com/search",
+                params={"q": query, "count": count, "mkt": mkt, "setlang": mkt[:2]},
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/125.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "text/html,application/xhtml+xml",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                },
+                timeout=12.0,
+                follow_redirects=True,
+            )
+            resp.raise_for_status()
+            html = resp.text
+        except httpx.RequestError as e:
+            return self.error_response("NETWORK_ERROR", f"访问 Bing 失败: {e}。bing_web 提供商会直接抓取 Bing 网页搜索结果，无需 Key。如果持续失败，可能是当前网络环境无法访问 bing.com。")
+
+        # 解析搜索结果
+        # Bing 网页版的搜索结果在 <li class="b_algo"> 中
+        # 标题: <h2><a href="...">title</a></h2>
+        # 摘要: <p> 或 <div class="b_caption">
+        results: list[dict] = []
+
+        # 方法1: 用正则提取每个 b_algo 块
+        algo_pattern = re.compile(
+            r'<li\s+class="b_algo"[^>]*>(.*?)</li>',
+            re.DOTALL,
+        )
+        # 标题在 <h2> 标签内的 <a> 中
+        h2_link_pattern = re.compile(
+            r'<h2[^>]*>.*?<a\s+(?:[^>]*\s)?href="(https?://[^"]+)"[^>]*>(.*?)</a>',
+            re.DOTALL | re.IGNORECASE,
+        )
+        # 备选: 非 h2 包裹的 a 标签
+        any_link_pattern = re.compile(
+            r'<a\s+(?:[^>]*\s)?href="(https?://[^"]+)"[^>]*>(.*?)</a>',
+            re.DOTALL | re.IGNORECASE,
+        )
+        snippet_pattern = re.compile(
+            r'<(?:p|div)\s+class="(?:b_lineclamp[^"]*|b_caption[^"]*)"[^>]*>(.*?)</(?:p|div)>',
+            re.DOTALL,
+        )
+        strip_tags = re.compile(r'<[^>]+>')
+
+        for algo_match in algo_pattern.finditer(html):
+            if len(results) >= count:
+                break
+            block = algo_match.group(1)
+
+            # 先尝试从 <h2> 中提取
+            link_match = h2_link_pattern.search(block)
+            if not link_match:
+                link_match = any_link_pattern.search(block)
+            if not link_match:
+                continue
+            url = link_match.group(1)
+            if not url.startswith("http"):
+                continue
+            # 跳过 Bing 自己的链接
+            if any(skip in url for skip in ["bing.com", "microsoft.com", "go.microsoft.com"]):
+                continue
+
+            # 从 <a> 标签中提取纯文本标题
+            raw_title = strip_tags.sub("", link_match.group(2)).strip()
+            raw_title = _html.unescape(raw_title)
+            # 标题通常以 › 结尾的路径形式出现，取其最右边的有意义文本
+            if "›" in raw_title:
+                # 如 "baidu.com › item › 杭州" → 取最后一段
+                parts = [p.strip() for p in raw_title.split("›")]
+                title = parts[-1] if parts[-1] else (parts[-2] if len(parts) >= 2 else raw_title)
+            else:
+                title = raw_title
+
+            if not title or len(title) < 2:
+                continue
+            # 跳过 Bing 自己的链接
+            if "bing.com" in url or "microsoft.com/bing" in url:
+                continue
+
+            # 提取摘要
+            snippet = ""
+            snip_match = snippet_pattern.search(block)
+            if snip_match:
+                snippet = strip_tags.sub("", snip_match.group(1)).strip()
+                snippet = _html.unescape(snippet)
+            if not snippet:
+                # 备选: 取 block 中所有 <p> 文本
+                paras = re.findall(r"<p[^>]*>(.*?)</p>", block, re.DOTALL)
+                texts = [strip_tags.sub("", p).strip() for p in paras]
+                snippet = " ".join(t for t in texts if t)
+
+            results.append({
+                "title": title,
+                "url": url,
+                "snippet": snippet[:500],
+            })
+
+        if not results:
+            # 备选方案: 降级到简单解析
+            # 匹配页面中所有 https:// 链接及其周围的描述文本
+            simple_links = re.findall(
+                r'<a\s+href="(https?://[^"]+)"[^>]*>(.*?)</a>',
+                html,
+                re.DOTALL,
+            )
+            for url, raw_title in simple_links:
+                if len(results) >= count:
+                    break
+                title = strip_tags.sub("", raw_title).strip()
+                if not title or not url.startswith("http"):
+                    continue
+                if any(skip in url for skip in ["bing.com", "microsoft.com", "go.microsoft.com"]):
+                    continue
+                if len(title) < 5:
+                    continue
+                results.append({
+                    "title": title,
+                    "url": url,
+                    "snippet": "",
+                })
+
+        if not results:
+            return self.error_response(
+                "EMPTY_RESULTS",
+                f"Bing 网页搜索未返回可解析的结果。可尝试: 1) 用英文关键词搜索 2) 设置 WEB_SEARCH_PROVIDER=bing 并配置 BING_SEARCH_KEY",
+            )
+
+        return {
+            "status": "success",
+            "data": {
+                "query": query,
+                "total": len(results),
+                "results": results,
+                "provider": "bing_web (free, no key)",
+            },
+        }
 
     # ── Bing Search (Azure) ───────────────────────────────────────────
 

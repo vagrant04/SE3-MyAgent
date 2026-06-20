@@ -1,0 +1,159 @@
+# =============================================================================
+# GitLab CI for myagent
+#
+# 适配 shell executor 的 GitLab Runner：
+# - 不使用 image:（shell executor 会忽略）
+# - 自动探测 runner 主机上可用的 python（优先 3.12 → 3.11 → 3.10 → python3）
+# - 用 venv 隔离依赖，避免污染主机
+# =============================================================================
+
+stages:
+  - smoke
+  - test
+  - quality
+  - e2e
+
+# ── 公共模板 ──────────────────────────────────────────────────────────────────
+.python-base:
+  before_script:
+    # 自动探测可用的 python 解释器
+    - |
+      for cand in python3.12 python3.11 python3.10 python3; do
+        if command -v "$cand" >/dev/null 2>&1; then
+          PY_BIN="$cand"
+          break
+        fi
+      done
+      if [ -z "$PY_BIN" ]; then
+        echo "ERROR: 找不到 python3.10+ 解释器。请在 runner 主机上安装 python3。"
+        exit 1
+      fi
+      echo "Using $PY_BIN ($($PY_BIN --version))"
+      export PY_BIN
+    # 创建/复用 venv（隔离依赖，避免动主机 python）
+    - $PY_BIN -m venv .venv-ci
+    - source .venv-ci/bin/activate
+    - python -V
+    - python -m pip install --upgrade pip -q
+    - pip install -r requirements.txt -q
+  cache:
+    key:
+      files:
+        - requirements.txt
+    paths:
+      - .cache/pip
+      - .venv-ci/
+  variables:
+    PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+    # 给 config.py 提供哑值，避免启动期校验 .env 报错
+    BASE_URL: "http://127.0.0.1:9/v1"
+    API_KEY: "dummy"
+    MODEL_NAME: "dummy"
+    # 工具一律走 mock，CI 不依赖真实外部 API
+    MOCK_MODE: "true"
+
+# =============================================================================
+# Stage 1: 冒烟 — 全模块 import + CLI 冷启动
+# =============================================================================
+smoke:
+  extends: .python-base
+  stage: smoke
+  script:
+    - echo "=== runner 主机环境探测 ==="
+    - uname -a || true
+    - cat /etc/os-release 2>/dev/null | head -3 || true
+    - ls /usr/bin/python* 2>/dev/null || true
+    - echo "=== 1. 验证全部模块能 import ==="
+    - |
+      python - <<'PY'
+      import importlib, sys
+      modules = [
+          "agent_core", "cli", "config", "conversation",
+          "knowledge", "knowledge_base", "memory",
+          "multi_agent", "skill_manager", "tool_registry",
+          "tools", "tools.attraction", "tools.base",
+          "tools.budget", "tools.transport", "tools.weather",
+          "skills.local_events",
+      ]
+      failed = []
+      for m in modules:
+          try:
+              importlib.import_module(m)
+              print(f"  OK  {m}")
+          except Exception as e:
+              failed.append((m, repr(e)))
+              print(f"  ERR {m}: {e}")
+      if failed:
+          print(f"\n{len(failed)} module(s) failed to import")
+          sys.exit(1)
+      print(f"\nAll {len(modules)} modules imported successfully")
+      PY
+    - echo "=== 2. CLI 冷启动 + /quit 立即退出 ==="
+    - printf "/quit\n" | timeout 15 python cli.py
+    - echo "CLI started and exited cleanly"
+
+# =============================================================================
+# Stage 2: 单元测试
+# =============================================================================
+unit-tests:
+  extends: .python-base
+  stage: test
+  needs: ["smoke"]
+  script:
+    - pip install pytest pytest-cov -q
+    - pytest --maxfail=5 -v tools/test_tools.py test_skill_manager.py
+    - pytest --cov=. --cov-report=term-missing --cov-report=xml
+            tools/test_tools.py test_skill_manager.py || true
+  coverage: '/(?i)total.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
+  artifacts:
+    when: always
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    expire_in: 1 week
+
+# =============================================================================
+# Stage 3: 代码质量（不阻塞合并）
+# =============================================================================
+lint:
+  extends: .python-base
+  stage: quality
+  needs: ["smoke"]
+  allow_failure: true
+  script:
+    - pip install ruff -q
+    - ruff check . --output-format=concise
+    - ruff format --check .
+
+# =============================================================================
+# Stage 4: 依赖漏洞扫描（不阻塞合并）
+# =============================================================================
+security:
+  extends: .python-base
+  stage: quality
+  needs: ["smoke"]
+  allow_failure: true
+  script:
+    - pip install pip-audit -q
+    - pip-audit -r requirements.txt --desc
+
+# =============================================================================
+# Stage 5: E2E 真 LLM 调用（手动触发，需配 secrets）
+# =============================================================================
+e2e:
+  extends: .python-base
+  stage: e2e
+  needs: ["smoke"]
+  allow_failure: true
+  variables:
+    BASE_URL: "$LLM_BASE_URL"
+    API_KEY: "$LLM_API_KEY"
+    MODEL_NAME: "$LLM_MODEL_NAME"
+    MOCK_MODE: "true"
+  rules:
+    - if: '$LLM_BASE_URL && $LLM_API_KEY && $LLM_MODEL_NAME'
+      when: manual
+    - when: never
+  script:
+    - python healthcheck.py

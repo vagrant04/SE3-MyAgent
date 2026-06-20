@@ -24,6 +24,11 @@ def _get_builtin_tools() -> list[BaseTool]:
     ]
 
 
+def get_builtin_tool_names() -> set[str]:
+    """返回所有内置工具的名称集合（不含动态技能）"""
+    return {t.name for t in _get_builtin_tools()}
+
+
 def get_all_tools() -> list[BaseTool]:
     """返回所有已注册工具的实例列表（内置 + 用户上传技能 + 组合式Skill工具）"""
     tools = _get_builtin_tools()
@@ -73,5 +78,6 @@ __all__ = [
     "WebFetchTool",
     "get_all_tools",
     "get_tool_by_name",
+    "get_builtin_tool_names",
     "set_mock_weather_scenario",
 ]

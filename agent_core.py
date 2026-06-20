@@ -749,13 +749,30 @@ class AutonomousTravelAgent:
         rag_context: str = "",
         long_mem_context: str = "",
     ) -> dict[str, Any]:
-        # 获取本次会话全部的历史记录（不加 limit）
-        recent_short = self.short_memory.recent(limit=None)
+        # 短期记忆做滑动窗口截断，避免线性增长 + 帮助前缀缓存
+        recent_short = self.short_memory.recent(limit=20)
         tool_docs = [
             {"name": t.name, "description": t.description, "parameters": t.parameters}
             for t in self.tools if t.name in self.enabled_tools
         ]
 
+        # 输出 schema 是会话内稳定的常量，提到 system_prompt 里以最大化前缀缓存命中
+        output_schema = {
+            "thought": "string",
+            "plan_update": "string, 仅允许写状态标记，例如: 1:已完成;2:进行中",
+            "objective_update": "string, 强制总结本轮获得的重要信息/新约束，以累加到核心上下文中",
+            "action": {
+                "type": "tool_call | final_answer | converge | reflect",
+                "tool_name": "string, when type=tool_call",
+                "arguments": "object, when type=tool_call",
+                "final_answer": "string, when type=final_answer (必须标注知识来源出处)",
+                "summary": "string, when type=converge (必须标注知识来源出处)",
+            },
+        }
+
+        # ── system prompt: 全部为会话内稳定内容，最大化 LLM 服务端前缀缓存命中 ──
+        # 命中前缀缓存可让 token 成本降到约 1/10、首 token 延迟降 50%+。
+        # 关键约束：本段任何字段都不要塞 step/steps_remaining 等每步变化的值。
         system_prompt = (
             "你是一个自治旅行规划 Agent，不是固定 workflow。\n"
             "你必须每一轮自主选择下一步行动：反思、调用工具、或输出最终答案。\n"
@@ -769,7 +786,11 @@ class AutonomousTravelAgent:
             "当信息暂不完整但已可交付阶段结果时，请使用 converge 动作主动收敛。\n"
             "当剩余步数很少时，优先收敛而不是继续发散探索。\n"
             "【RAG知识增强】：如果下方提供了【检索到的外部知识】，你必须在回答中引用并标注出处来源。格式：在相关内容后标注 [来源: xxx]。\n"
-            "请仅输出 JSON，不要 markdown，不要多余文字。"
+            "请仅输出 JSON，不要 markdown，不要多余文字。\n\n"
+            "【可用工具列表】\n"
+            f"{json.dumps(tool_docs, ensure_ascii=False, indent=2)}\n\n"
+            "【输出格式 (output_schema)】\n"
+            f"{json.dumps(output_schema, ensure_ascii=False, indent=2)}"
         )
 
         # 渲染工作记忆
@@ -804,25 +825,14 @@ class AutonomousTravelAgent:
                 "=========================================\n"
             )
 
+        # user 消息：只含真正每步变化的动态字段；
+        # available_tools / output_schema 已上移到 system_prompt 以利前缀缓存。
         user_prompt = {
             "step": step,
             "steps_remaining": steps_remaining,
             "convergence_hint": convergence_hint,
             "goal": user_input,
             "recent_short": recent_short,
-            "available_tools": tool_docs,
-            "output_schema": {
-                "thought": "string",
-                "plan_update": "string, 仅允许写状态标记，例如: 1:已完成;2:进行中",
-                "objective_update": "string, 强制总结本轮获得的重要信息/新约束，以累加到核心上下文中",
-                "action": {
-                    "type": "tool_call | final_answer | converge | reflect",
-                    "tool_name": "string, when type=tool_call",
-                    "arguments": "object, when type=tool_call",
-                    "final_answer": "string, when type=final_answer (必须标注知识来源出处)",
-                    "summary": "string, when type=converge (必须标注知识来源出处)",
-                },
-            },
         }
 
         completion = self._request_chat_completion(

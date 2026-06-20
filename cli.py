@@ -4,6 +4,7 @@ import json
 import sys
 
 import questionary
+from prompt_toolkit.shortcuts import prompt as pt_prompt
 
 from agent_core import AutonomousTravelAgent
 from config import load_settings
@@ -79,7 +80,7 @@ def main() -> None:
 
     while True:
         try:
-            user_text = input("\n你> ").strip()
+            user_text = pt_prompt([("class:prompt", "\n你> ")], multiline=False).strip()
         except (KeyboardInterrupt, EOFError):
             print("\n已退出。")
             break
@@ -476,7 +477,7 @@ def main() -> None:
                 )
                 continue
             if action == "search":
-                query = input("搜索关键词> ").strip()
+                query = pt_prompt([("class:prompt", "搜索关键词> ")], multiline=False).strip()
                 if not query:
                     continue
                 hits = knowledge_base.search(query, top_k=5)

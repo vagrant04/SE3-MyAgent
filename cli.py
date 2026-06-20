@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import os
+import sys
 
 import questionary
 
@@ -9,6 +9,19 @@ from agent_core import AutonomousTravelAgent
 from config import load_settings
 from conversation import ConversationManager
 from knowledge import SharedKnowledgeBase
+
+
+def _clear_screen() -> None:
+    """跨平台清屏。
+
+    Windows cmd 用 `cls`、Unix 用 `clear` 的旧做法不够稳：
+    cmd 之外的 Windows 终端（如 Git Bash）会找不到 cls。
+    这里改用 ANSI 转义序列，零依赖、跨平台、不开 shell。
+    Windows 10+ 的现代终端、PowerShell、cmd 都已支持 ANSI。
+    """
+    # \033[2J 清整个屏幕，\033[H 把光标移到左上角
+    sys.stdout.write("\033[2J\033[H")
+    sys.stdout.flush()
 
 
 def _print_event(event: dict) -> None:
@@ -40,7 +53,7 @@ def _create_agent(settings, conv_mgr, knowledge_base):
 
 
 def main() -> None:
-    os.system("clear")
+    _clear_screen()
     print("欢迎使用旅行规划自治Agent")
     print("输入旅行需求开始规划；输入 /help 查看更多命令。\n")
     settings = load_settings()
@@ -315,7 +328,7 @@ def main() -> None:
         if user_text == "/new":
             active_id = conv_mgr.create_conversation()
             agent = _create_agent(settings, conv_mgr, knowledge_base)
-            os.system("clear")
+            _clear_screen()
             print(f"已新建对话")
             continue
 
@@ -338,7 +351,7 @@ def main() -> None:
                 continue
             conv_mgr.set_active(selected)
             agent = _create_agent(settings, conv_mgr, knowledge_base)
-            os.system("clear")
+            _clear_screen()
             print(f"已切换到: {conv_mgr.get_active_title()}")
             records = conv_mgr.get_records(selected)
             if records:
@@ -385,7 +398,7 @@ def main() -> None:
                 conv_mgr.create_conversation()
                 is_new = True
             agent = _create_agent(settings, conv_mgr, knowledge_base)
-            os.system("clear")
+            _clear_screen()
             records = conv_mgr.get_records(conv_mgr.get_active_id() or "")
             if is_new:
                 print("已删除（全部对话已清空，已自动创建新对话）\n")

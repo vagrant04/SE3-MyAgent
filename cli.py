@@ -80,24 +80,47 @@ def main() -> None:
 
         if user_text == "/help":
             print("命令列表:")
-            print("  /new     - 新建对话（清空上下文）")
-            print("  /list    - 列出并切换对话（上下键选择）")
-            print("  /delete  - 交互式删除对话")
-            print("  /tool    - 管理工具（启用/禁用）")
-        # --- 下面手动保留双方增加的代码 ---
-            print("  /skill      - 管理上传的技能（列出/上传/移除/创建）")
+            print("  /new        - 新建对话（清空上下文）")
+            print("  /list       - 列出并切换对话（上下键选择）")
+            print("  /delete     - 交互式删除对话")
+            print("  /tool       - 管理内置工具的启用/禁用")
+            print("  /skill      - 管理技能（列出/上传/创建/启用禁用/移除/重载）")
             print("  /knowledge  - 管理跨对话共享知识（查看/搜索/删除/清空）")
             print("  /status     - 查看 Agent 内部状态")
             print("  /quit       - 退出")
             continue
         
         if user_text == "/tool":
-            all_names = [t.name for t in agent.tools]
-            checks = [questionary.Choice(name, checked=(name in agent.enabled_tools)) for name in all_names]
-            selected = questionary.checkbox("选择启用的工具 (空格勾选，回车确认):", choices=checks).ask()
+            from skill_manager import get_skill_manager
+            from tool_registry import get_tool_registry
+
+            # 内置工具 = agent.tools 中不属于已安装技能的那部分
+            skill_names = {s["name"] for s in get_skill_manager().list_skills()}
+            builtin_names = [t.name for t in agent.tools if t.name not in skill_names]
+
+            if not builtin_names:
+                print("当前没有内置工具。")
+                continue
+
+            checks = [
+                questionary.Choice(name, value=name, checked=(name in agent.enabled_tools))
+                for name in builtin_names
+            ]
+            selected = questionary.checkbox(
+                "选择启用的内置工具 (空格勾选，回车确认):",
+                choices=checks,
+            ).ask()
             if selected is not None:
-                agent.enabled_tools = set(selected)
-                print(f"已更新: {', '.join(sorted(agent.enabled_tools)) if agent.enabled_tools else '(全部关闭)'}")
+                selected_set = set(selected)
+                registry = get_tool_registry()
+                for name in builtin_names:
+                    if name in selected_set:
+                        registry.enable_builtin(name)
+                    else:
+                        registry.disable_builtin(name)
+                agent.reload_tools()
+                enabled_builtin = sorted(n for n in selected_set)
+                print(f"已更新内置工具: {', '.join(enabled_builtin) if enabled_builtin else '(全部关闭)'}")
             continue
 
         if user_text == "/skill":
@@ -108,9 +131,10 @@ def main() -> None:
                 choices=[
                     questionary.Choice("列出已安装技能", value="list"),
                     questionary.Choice("上传新技能", value="upload"),
+                    questionary.Choice("交互式创建技能", value="create"),
+                    questionary.Choice("启用 / 禁用技能", value="toggle"),
                     questionary.Choice("移除技能", value="remove"),
                     questionary.Choice("重新加载技能", value="reload"),
-                    questionary.Choice("交互式创建技能", value="create"),
                     questionary.Choice("返回", value="back"),
                 ],
             ).ask()
@@ -121,9 +145,11 @@ def main() -> None:
                     print("暂无已安装的技能。使用「上传新技能」或「交互式创建技能」来添加。")
                 else:
                     for s in skills:
-                        status_icon = "✓" if s["status"] == "enabled" else "✗"
+                        is_enabled = s["status"] == "enabled"
+                        status_icon = "✓" if is_enabled else "✗"
+                        status_tag = "" if is_enabled else "  [已禁用]"
                         installed = s.get("installed_at", "")[:16] if s.get("installed_at") else "?"
-                        print(f"  {status_icon} {s['name']}  ({s['filename']})  安装于: {installed}")
+                        print(f"  {status_icon} {s['name']}  ({s['filename']})  安装于: {installed}{status_tag}")
 
             elif action == "upload":
                 filepath = questionary.path("输入技能文件路径 (.py 文件):").ask()
@@ -136,6 +162,35 @@ def main() -> None:
                         print(f"上传失败: {result.get('error', '未知错误')}")
                 else:
                     print("已取消。")
+
+            elif action == "toggle":
+                skills = mgr.list_skills()
+                if not skills:
+                    print("暂无已安装的技能。")
+                else:
+                    checks = [
+                        questionary.Choice(
+                            f"{s['name']} ({s['filename']})",
+                            value=s["name"],
+                            checked=(s["status"] == "enabled"),
+                        )
+                        for s in skills
+                    ]
+                    selected = questionary.checkbox(
+                        "选择启用的技能 (空格勾选，回车确认):",
+                        choices=checks,
+                    ).ask()
+                    if selected is not None:
+                        selected_set = set(selected)
+                        for s in skills:
+                            name = s["name"]
+                            if name in selected_set:
+                                mgr.enable_skill(name)
+                            else:
+                                mgr.disable_skill(name)
+                        agent.reload_tools()
+                        enabled_names = sorted(selected_set)
+                        print(f"已更新技能: {', '.join(enabled_names) if enabled_names else '(全部禁用)'}")
 
             elif action == "remove":
                 skills = mgr.list_skills()
@@ -189,6 +244,7 @@ def main() -> None:
                     questionary.Choice("查看全部", value="list"),
                     questionary.Choice("搜索", value="search"),
                     questionary.Choice("删除某条", value="delete"),
+                    questionary.Choice("压缩 (合并去重 + 解决冲突)", value="compact"),
                     questionary.Choice("清空全部", value="clear"),
                     questionary.Choice("返回", value="back"),
                 ],
@@ -202,6 +258,27 @@ def main() -> None:
                 else:
                     for i, it in enumerate(items, 1):
                         print(f"{i}. {it.get('content', '')}  (tags={it.get('tags', [])})")
+                    print(f"\n当前共 {len(items)} 条")
+                continue
+            if action == "compact":
+                if knowledge_base.is_compacting():
+                    print("已有压缩任务在后台运行，请稍候...")
+                    continue
+                before = knowledge_base.count()
+                if before == 0:
+                    print("库为空，无需压缩。")
+                    continue
+                print(f"开始压缩（当前 {before} 条），调用 LLM 合并冲突中...")
+                result = knowledge_base.compact(
+                    llm_caller=agent._request_chat_completion,
+                    force=True,
+                )
+                if result.get("error"):
+                    print(f"压缩异常（已回退到截断模式）: {result['error']}")
+                print(
+                    f"压缩完成: {result['before']} → {result['after']} 条"
+                    f" (模式: {result['mode']})"
+                )
                 continue
             if action == "search":
                 query = input("搜索关键词> ").strip()

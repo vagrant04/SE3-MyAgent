@@ -1,11 +1,10 @@
 # =============================================================================
-# GitLab CI for myagent (旅行规划自治 Agent)
+# GitLab CI for myagent
 #
-# 目标：项目能跑起来 = smoke + unit-tests 两个阻塞 job 必须绿
-# 其他 job (lint / security / e2e) 设为 allow_failure 不阻塞合并
-#
-# 使用前请在 GitLab 项目 Settings → CI/CD → Variables 中配置 secrets（可选）：
-#   LLM_BASE_URL, LLM_API_KEY, LLM_MODEL_NAME  （仅 e2e job 需要）
+# 适配 shell executor 的 GitLab Runner：
+# - 不使用 image:（shell executor 会忽略）
+# - 自动探测 runner 主机上可用的 python（优先 3.12 → 3.11 → 3.10 → python3）
+# - 用 venv 隔离依赖，避免污染主机
 # =============================================================================
 
 stages:
@@ -14,25 +13,44 @@ stages:
   - quality
   - e2e
 
-# ── 公共配置（被各 job 通过 extends 引用） ────────────────────────────────────
+# ── 公共模板 ──────────────────────────────────────────────────────────────────
 .python-base:
-  image: python:3.12-slim
   before_script:
+    # 自动探测可用的 python 解释器
+    - |
+      for cand in python3.12 python3.11 python3.10 python3; do
+        if command -v "$cand" >/dev/null 2>&1; then
+          PY_BIN="$cand"
+          break
+        fi
+      done
+      if [ -z "$PY_BIN" ]; then
+        echo "ERROR: 找不到 python3.10+ 解释器。请在 runner 主机上安装 python3。"
+        exit 1
+      fi
+      echo "Using $PY_BIN ($($PY_BIN --version))"
+      export PY_BIN
+    # 创建/复用 venv（隔离依赖，避免动主机 python）
+    - $PY_BIN -m venv .venv-ci
+    - source .venv-ci/bin/activate
     - python -V
-    - python -m pip install --upgrade pip
-    - pip install -r requirements.txt
+    - python -m pip install --upgrade pip -q
+    - pip install -r requirements.txt -q
   cache:
     key:
       files:
         - requirements.txt
     paths:
       - .cache/pip
+      - .venv-ci/
   variables:
     PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
     # 给 config.py 提供哑值，避免启动期校验 .env 报错
     BASE_URL: "http://127.0.0.1:9/v1"
     API_KEY: "dummy"
     MODEL_NAME: "dummy"
+    # 工具一律走 mock，CI 不依赖真实外部 API
+    MOCK_MODE: "true"
 
 # =============================================================================
 # Stage 1: 冒烟 — 全模块 import + CLI 冷启动
@@ -40,11 +58,11 @@ stages:
 smoke:
   extends: .python-base
   stage: smoke
-  parallel:
-    matrix:
-      - PYTHON_VERSION: ["3.11", "3.12"]
-  image: python:${PYTHON_VERSION}-slim
   script:
+    - echo "=== runner 主机环境探测 ==="
+    - uname -a || true
+    - cat /etc/os-release 2>/dev/null | head -3 || true
+    - ls /usr/bin/python* 2>/dev/null || true
     - echo "=== 1. 验证全部模块能 import ==="
     - |
       python - <<'PY'
@@ -71,8 +89,6 @@ smoke:
       print(f"\nAll {len(modules)} modules imported successfully")
       PY
     - echo "=== 2. CLI 冷启动 + /quit 立即退出 ==="
-    # CLI 是交互式的，喂一个 /quit 让它立即退出
-    # 启动期任何 ImportError / 顶层异常都会让进程非 0 退出
     - printf "/quit\n" | timeout 15 python cli.py
     - echo "CLI started and exited cleanly"
 
@@ -84,9 +100,8 @@ unit-tests:
   stage: test
   needs: ["smoke"]
   script:
-    - pip install pytest pytest-cov
+    - pip install pytest pytest-cov -q
     - pytest --maxfail=5 -v tools/test_tools.py test_skill_manager.py
-    # 覆盖率作为附加信息（不阻塞）
     - pytest --cov=. --cov-report=term-missing --cov-report=xml
             tools/test_tools.py test_skill_manager.py || true
   coverage: '/(?i)total.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
@@ -107,7 +122,7 @@ lint:
   needs: ["smoke"]
   allow_failure: true
   script:
-    - pip install ruff
+    - pip install ruff -q
     - ruff check . --output-format=concise
     - ruff format --check .
 
@@ -120,7 +135,7 @@ security:
   needs: ["smoke"]
   allow_failure: true
   script:
-    - pip install pip-audit
+    - pip install pip-audit -q
     - pip-audit -r requirements.txt --desc
 
 # =============================================================================
@@ -130,14 +145,13 @@ e2e:
   extends: .python-base
   stage: e2e
   needs: ["smoke"]
-  when: manual
   allow_failure: true
   variables:
     BASE_URL: "$LLM_BASE_URL"
     API_KEY: "$LLM_API_KEY"
     MODEL_NAME: "$LLM_MODEL_NAME"
+    MOCK_MODE: "true"
   rules:
-    # 仅当 secrets 都配齐时才允许触发
     - if: '$LLM_BASE_URL && $LLM_API_KEY && $LLM_MODEL_NAME'
       when: manual
     - when: never

@@ -53,10 +53,30 @@ def _create_agent(settings, conv_mgr, knowledge_base):
     )
 
 
+def _print_banner() -> None:
+    """打印启动 banner —— 小蓝鲸（Braille 点阵风格）"""
+    B = "\033[34m"
+    R = "\033[0m"
+
+    # Braille 点阵鲸鱼图案
+    whale = f"""                       {B}⣀⣤⣤⣄⣀{R}
+                    {B}⢀⣼⣿⣿⣿⣿⣿⣷⣦⣄{R}
+                    {B}⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣄{R}     {B}⢤⣀{R}     {B}⢀⣼{R}
+                    {B}⣿⣿⣿⣿⣿⣹⣿⣿⣿⣿⣿⣿⣷⣄{R}   {B}⠻⣿⣦⣶⣿⠏{R}
+                    {B}⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣄{R} {B}⠈⠛⡟⠁{R}
+                     {B}⠈⠉⠛⠛⠿⠿⢿⢿⣿⣷⣿⣿⣿⣿⣿⣷⣦⣤⡇{R}
+                          {B}⠈⠻⣿{R} {B}⠉⠛⠋⠉⠉⠉⠉⠁{R}
+"""
+
+    # 项目名称
+    print(whale)
+    print(f"           {B}蓝鲸旅行 · Travel Agent{R}")
+    print()
+
+
 def main() -> None:
     _clear_screen()
-    print("欢迎使用旅行规划自治Agent")
-    print("输入旅行需求开始规划；输入 /help 查看更多命令。\n")
+    _print_banner()
     settings = load_settings()
     conv_mgr = ConversationManager()
     knowledge_base = SharedKnowledgeBase()

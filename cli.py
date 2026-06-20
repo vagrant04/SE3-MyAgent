@@ -25,23 +25,67 @@ def _clear_screen() -> None:
     sys.stdout.flush()
 
 
+def _truncate(text: str, max_lines: int = 2, max_width: int = 100) -> str:
+    """截断长文本：超过 max_lines 行时只显示前两行 + 省略提示"""
+    lines = text.split("\n")
+    if len(lines) <= max_lines:
+        return text
+    shown = "\n".join(lines[:max_lines])
+    # 对每行也做宽度截断
+    truncated_lines = []
+    for line in shown.split("\n"):
+        if len(line) > max_width:
+            truncated_lines.append(line[:max_width] + "…")
+        else:
+            truncated_lines.append(line)
+    extra = len(lines) - max_lines
+    return "\n".join(truncated_lines) + f"\n  ... 省略 {extra} 行"
+
+
 def _print_event(event: dict) -> None:
     et = event.get("event_type")
     data = event.get("data", {})
+
+    # 颜色定义
+    DIM = "\033[2m"       # 暗色（思考）
+    YEL = "\033[33m"      # 黄色（工具）
+    RED = "\033[31m"      # 红色（错误）
+    CYN = "\033[36m"      # 青色（最终输出标题）
+    RST = "\033[0m"       # 重置
+
     if et == "thought":
-        print(f"[思考] {data.get('content', '')}")
+        content = data.get("content", "")
+        truncated = _truncate(content, max_lines=2)
+        print(f"{DIM}  ⚡ {truncated}{RST}")
+
     elif et == "tool_call":
-        tool_name = data.get("tool_name", "")
-        params = json.dumps(data.get("params", {}), ensure_ascii=False)
-        print(f"[工具调用] {tool_name} {params}")
+        tool_name = data.get("tool_name", "?")
+        params = data.get("params", {})
+        params_str = json.dumps(params, ensure_ascii=False)
+        if len(params_str) > 120:
+            params_str = params_str[:120] + "…"
+        print(f"{YEL}  🔧 {tool_name}{RST} {DIM}{params_str}{RST}")
+
     elif et == "observation":
-        print(f"[观察] {data.get('result_summary', '')}")
+        summary = data.get("result_summary", "")
+        # 工具结果截断为两行
+        truncated = _truncate(summary, max_lines=2, max_width=120)
+        print(f"{DIM}  └─ {truncated}{RST}")
+
     elif et == "correction":
-        print(f"[修正] {json.dumps(data, ensure_ascii=False)}")
+        content = json.dumps(data, ensure_ascii=False)
+        truncated = _truncate(content, max_lines=2)
+        print(f"{YEL}  ✎ 修正{RST} {DIM}{truncated}{RST}")
+
     elif et == "final":
-        print(f"[最终输出] {data.get('final_response', '')}")
+        print(f"\n{CYN}┌{'─'*50}┐{RST}")
+        print(f"{CYN}│{RST}  {data.get('final_response', '')}")
+        print(f"{CYN}└{'─'*50}┘{RST}\n")
+
     elif et == "error":
-        print(f"[错误] {json.dumps(data, ensure_ascii=False)}")
+        content = json.dumps(data, ensure_ascii=False)
+        truncated = _truncate(content, max_lines=3)
+        print(f"{RED}  ✖ {truncated}{RST}")
 
 
 def _create_agent(settings, conv_mgr, knowledge_base):

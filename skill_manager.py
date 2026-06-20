@@ -564,11 +564,12 @@ class SkillManager:
                 properties[pname] = {"type": ptype, "description": f"{pname}参数"}
                 required.append(pname)
 
-        # Step 4: 类名
-        class_name = "".join(word.capitalize() for word in name.split("_")) + "Skill"
+        # Step 4: 类名（必须是合法的 Python 标识符）
+        class_name = "".join(word.capitalize() for word in name.replace("-", "_").split("_")) + "Skill"
         class_name_suggestion = questionary.text(
             "Python 类名:",
             default=class_name,
+            validate=lambda x: x.strip().isidentifier() or "类名必须是合法的 Python 标识符（仅字母/数字/下划线，不能以数字开头）",
         ).ask()
         if not class_name_suggestion:
             return {"status": "cancelled", "tool_name": None, "filename": None, "error": None}
@@ -648,17 +649,28 @@ class SkillManager:
                 f'"description": "{pinfo["description"]}"}},'
             )
 
-        # _execute 参数签名
-        execute_params = ", ".join(
-            [f'{p}: {properties[p].get("type", "str")} = ""' if properties[p]["type"] == "string" else
-             f'{p}: {properties[p].get("type", "str")} = 0' for p in required]
-        ) if required else ""
+        # JSON Schema 类型 → Python 类型注解 & 默认值
+        _type_map = {
+            "string": ("str", '""'),
+            "integer": ("int", "0"),
+            "number": ("float", "0.0"),
+            "boolean": ("bool", "False"),
+            "array": ("list", "None"),
+            "object": ("dict", "None"),
+        }
 
-        # _execute 返回构造
-        if required:
-            result_parts = ", ".join([f'"{p}": {p}' for p in required])
-        else:
-            result_parts = ""
+        # _execute 参数签名（用合法的 Python 类型）
+        param_pieces: list[str] = []
+        for p in required:
+            json_type = properties[p].get("type", "string")
+            py_type, py_default = _type_map.get(json_type, ("str", '""'))
+            param_pieces.append(f'{p}: {py_type} = {py_default}')
+        execute_params = ", ".join(param_pieces)
+
+        # _execute 返回构造：每个字段独立一行，且末尾都带逗号
+        result_lines: list[str] = []
+        for p in required:
+            result_lines.append(f'                "{p}": {p},')
 
         code = f'''"""
 技能: {tool_name} — {description}
@@ -694,7 +706,7 @@ class {class_name}(BaseTool):
         return {{
             "status": "success",
             "data": {{
-                {result_parts}
+{chr(10).join(result_lines)}
                 "note": "这是自动生成的骨架代码，请编辑 _execute 方法实现真实逻辑",
             }},
         }}

@@ -7,6 +7,8 @@ from .attraction import AttractionSearchTool
 from .weather import WeatherQueryTool, set_mock_weather_scenario
 from .transport import TransportDistanceTool
 from .budget import BudgetCurrencyTool, ExchangeRateTool
+from .web_search import WebSearchTool
+from .web_fetch import WebFetchTool
 
 
 def _get_builtin_tools() -> list[BaseTool]:
@@ -17,12 +19,16 @@ def _get_builtin_tools() -> list[BaseTool]:
         TransportDistanceTool(),
         BudgetCurrencyTool(),
         ExchangeRateTool(),
+        WebSearchTool(),
+        WebFetchTool(),
     ]
 
 
 def get_all_tools() -> list[BaseTool]:
-    """返回所有已注册工具的实例列表（内置 + 用户上传技能）"""
+    """返回所有已注册工具的实例列表（内置 + 用户上传技能 + 组合式Skill工具）"""
     tools = _get_builtin_tools()
+
+    # 旧版：用户上传的单文件工具插件
     try:
         from skill_manager import get_skill_manager
         dynamic = get_skill_manager().get_dynamic_tools()
@@ -30,6 +36,21 @@ def get_all_tools() -> list[BaseTool]:
     except Exception:
         # 技能目录损坏或加载失败时优雅降级，不影响内置工具
         pass
+
+    # 新版：组合式 Skill 包提供的工具
+    try:
+        from skill_registry import SkillRegistry
+        registry = SkillRegistry()
+        registry.load_all()
+        skill_tools = registry.get_active_tools()
+        existing_names = {t.name for t in tools}
+        for st in skill_tools:
+            if st.name not in existing_names:
+                tools.append(st)
+                existing_names.add(st.name)
+    except Exception:
+        pass
+
     return tools
 
 
@@ -48,6 +69,8 @@ __all__ = [
     "TransportDistanceTool",
     "BudgetCurrencyTool",
     "ExchangeRateTool",
+    "WebSearchTool",
+    "WebFetchTool",
     "get_all_tools",
     "get_tool_by_name",
     "set_mock_weather_scenario",

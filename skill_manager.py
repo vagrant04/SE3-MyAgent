@@ -648,15 +648,18 @@ class SkillManager:
                 f'"description": "{pinfo["description"]}"}},'
             )
 
+        # JSON Schema type → Python type 映射
+        _type_map = {"string": "str", "integer": "int", "number": "float", "boolean": "bool"}
+
         # _execute 参数签名
         execute_params = ", ".join(
-            [f'{p}: {properties[p].get("type", "str")} = ""' if properties[p]["type"] == "string" else
-             f'{p}: {properties[p].get("type", "str")} = 0' for p in required]
+            [f'{p}: {_type_map.get(properties[p].get("type", "string"), "str")} = ""' if properties[p].get("type") == "string" else
+             f'{p}: {_type_map.get(properties[p].get("type", "string"), "str")} = 0' for p in required]
         ) if required else ""
 
         # _execute 返回构造
         if required:
-            result_parts = ", ".join([f'"{p}": {p}' for p in required])
+            result_parts = ", ".join([f'"{p}": {p}' for p in required]) + ","
         else:
             result_parts = ""
 

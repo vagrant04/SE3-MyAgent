@@ -86,6 +86,7 @@ def main() -> None:
             print("  /tool    - 管理工具（启用/禁用）")
         # --- 下面手动保留双方增加的代码 ---
             print("  /skill      - 管理上传的技能（列出/上传/移除/创建）")
+            print("  /skills     - 管理专业技能包（激活/停用/查看/列出）")
             print("  /knowledge  - 管理跨对话共享知识（查看/搜索/删除/清空）")
             print("  /status     - 查看 Agent 内部状态")
             print("  /quit       - 退出")
@@ -104,7 +105,7 @@ def main() -> None:
             from skill_manager import get_skill_manager
             mgr = get_skill_manager()
             action = questionary.select(
-                "技能管理:",
+                "传统工具插件管理 (单文件 .py 工具):",
                 choices=[
                     questionary.Choice("列出已安装技能", value="list"),
                     questionary.Choice("上传新技能", value="upload"),
@@ -175,6 +176,110 @@ def main() -> None:
                     print("已取消创建。")
                 else:
                     print(f"创建失败: {result.get('error', '未知错误')}")
+
+            continue
+
+        if user_text == "/skills":
+            action = questionary.select(
+                "专业技能包管理 (组合式 Skill):",
+                choices=[
+                    questionary.Choice("交互式创建技能包", value="create"),
+                    questionary.Choice("列出所有技能包", value="list"),
+                    questionary.Choice("激活技能包", value="activate"),
+                    questionary.Choice("停用技能包", value="deactivate"),
+                    questionary.Choice("查看技能包详情", value="info"),
+                    questionary.Choice("重新加载技能包", value="reload"),
+                    questionary.Choice("返回", value="back"),
+                ],
+            ).ask()
+
+            if action == "create":
+                print("交互式技能包创建向导...\n")
+                result = agent.skill_registry.create_skill_interactive()
+                if result["status"] == "success":
+                    agent.skill_registry.load_all()
+                    agent.reload_tools()
+                    print(f"\n✅ 技能包 '{result['skill_name']}' 创建成功！")
+                    print(f"   目录: skills/{result['dir']}/")
+                    print(f"   下一步: 编辑 skills/{result['dir']}/domain_knowledge.md 填写领域知识")
+                    print(f"          编辑 skills/{result['dir']}/system_prompt.md 填写规划指导")
+                elif result["status"] == "cancelled":
+                    print("已取消创建。")
+                else:
+                    print(f"创建失败: {result.get('error', '未知错误')}")
+
+            elif action == "list":
+                skills = agent.skill_registry.list_skills()
+                if not skills:
+                    print("暂无已安装的专业技能包。")
+                    print("将技能包目录放入 skills/ 后使用 'reload' 加载。")
+                else:
+                    for s in skills:
+                        status_icon = "[激活]" if s["active"] else "[未激活]"
+                        print(f"  {status_icon} {s['name']} (优先级: {s['priority']})")
+                        print(f"    描述: {s['description']}")
+                        print(f"    触发词: {', '.join(s['triggers']) if s['triggers'] else '(无)'}")
+                        print(f"    工具数: {s['tool_count']} | 领域知识: {'✓' if s['has_knowledge'] else '✗'} | 提示指导: {'✓' if s['has_prompt'] else '✗'} | 输出模板: {'✓' if s['has_output_template'] else '✗'}")
+
+            elif action == "activate":
+                inactive = [s for s in agent.skill_registry.list_skills() if not s["active"]]
+                if not inactive:
+                    print("所有技能包已激活。")
+                else:
+                    choices = [questionary.Choice(f"{s['name']}: {s['description'][:50]}", value=s["name"]) for s in inactive]
+                    choices.append(questionary.Choice("返回", value="__back__"))
+                    target = questionary.select("选择要激活的技能包:", choices=choices).ask()
+                    if target and target != "__back__":
+                        if agent.skill_registry.activate(target):
+                            agent.reload_tools()
+                            print(f"技能包 '{target}' 已激活。")
+                        else:
+                            print(f"激活失败: 技能包 '{target}' 不存在。")
+
+            elif action == "deactivate":
+                active = [s for s in agent.skill_registry.list_skills() if s["active"]]
+                if not active:
+                    print("没有已激活的技能包。")
+                else:
+                    choices = [questionary.Choice(s["name"], value=s["name"]) for s in active]
+                    choices.append(questionary.Choice("返回", value="__back__"))
+                    target = questionary.select("选择要停用的技能包:", choices=choices).ask()
+                    if target and target != "__back__":
+                        agent.skill_registry.deactivate(target)
+                        agent.reload_tools()
+                        print(f"技能包 '{target}' 已停用。")
+
+            elif action == "info":
+                all_skills = agent.skill_registry.list_skills()
+                if not all_skills:
+                    print("暂无已安装的技能包。")
+                else:
+                    choices = [questionary.Choice(s["name"], value=s["name"]) for s in all_skills]
+                    choices.append(questionary.Choice("返回", value="__back__"))
+                    target = questionary.select("选择要查看的技能包:", choices=choices).ask()
+                    if target and target != "__back__":
+                        skill = agent.skill_registry.get_skill(target)
+                        if skill:
+                            print(f"名称: {skill.name}")
+                            print(f"描述: {skill.description}")
+                            print(f"触发词: {skill.triggers}")
+                            print(f"优先级: {skill.priority}")
+                            print(f"自定义工具数: {len(skill.get_tools())}")
+                            if skill.domain_knowledge:
+                                print(f"领域知识 (前300字):\n  {skill.domain_knowledge[:300]}...")
+                            if skill.system_prompt_fragment:
+                                print(f"系统提示 (前300字):\n  {skill.system_prompt_fragment[:300]}...")
+                            if skill.output_template:
+                                print(f"输出模板 (前200字):\n  {skill.output_template[:200]}...")
+                            if skill.workflow_templates:
+                                print(f"工作流模板数: {len(skill.workflow_templates)}")
+                        else:
+                            print(f"技能包 '{target}' 未找到。")
+
+            elif action == "reload":
+                names = agent.skill_registry.load_all()
+                agent.reload_tools()
+                print(f"已重新加载，共 {len(names)} 个技能包: {', '.join(names) if names else '(无)'}")
 
             continue
 

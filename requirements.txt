@@ -5,3 +5,5 @@ requests>=2.30.0
 fastapi>=0.115.0
 uvicorn>=0.30.0
 questionary>=2.0.0
+duckduckgo_search>=7.0.0
+trafilatura>=1.8.0

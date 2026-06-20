@@ -1,0 +1,19 @@
+{
+  "name": "hangzhou_travel",
+  "version": "1.0.0",
+  "author": "system",
+  "description": "杭州旅游规划专业技能包——提供西湖十景、灵隐寺、龙井茶文化、宋城千古情等深度领域知识和规划指导",
+  "triggers": [
+    "杭州", "西湖", "hangzhou", "灵隐寺", "雷峰塔", "宋城",
+    "龙井", "龙井村", "西溪湿地", "千岛湖", "断桥残雪",
+    "苏堤", "白堤", "钱塘江", "清河坊", "南宋"
+  ],
+  "priority": 5,
+  "tool_preferences": {
+    "search_attractions": 95,
+    "search_local_events": 85,
+    "query_weather": 90,
+    "calculate_distance": 70,
+    "calculate_budget": 65
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "chengdu_food",
+  "description": "成都美食旅游规划——火锅、川菜、串串、茶馆、熊猫基地",
+  "triggers": ["成都", "火锅", "串串", "川菜", "锦里", "宽窄巷子", "大熊猫", "都江堰", "武侯祠", "玉林路"],
+  "priority": 5,
+  "tool_preferences": {
+    "search_attractions": 90,
+    "query_weather": 80,
+    "calculate_budget": 85
+  }
+}

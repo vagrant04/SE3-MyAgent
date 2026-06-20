@@ -1,0 +1,13 @@
+{
+  "name": "shanghai_citywalk",
+  "description": "上海城市漫步规划——外滩、法租界、老城厢、美食、地铁交通",
+  "triggers": ["上海", "外滩", "陆家嘴", "法租界", "城隍庙", "shanghai", "南京路", "淮海路"],
+  "priority": 5,
+  "tool_preferences": {
+    "search_attractions": 95,
+    "search_local_events": 90,
+    "query_weather": 85,
+    "calculate_distance": 80,
+    "calculate_budget": 70
+  }
+}

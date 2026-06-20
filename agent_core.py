@@ -14,6 +14,7 @@ from conversation import ConversationManager
 from knowledge_base import KnowledgeBase
 from memory import LongTermMemory, ShortTermMemory, WorkingMemory
 from multi_agent import ExecutionMode, PlannerAgent, ReviewerAgent, ToolAgent
+from skill_registry import SkillRegistry
 from tools import get_all_tools
 
 
@@ -125,6 +126,9 @@ class AutonomousTravelAgent:
         self.planner_agent = PlannerAgent(settings)
         self.tool_agent = ToolAgent(settings)
         self.reviewer_agent = ReviewerAgent(settings)
+        # Composite Skill 系统（组合式专业技能包）
+        self.skill_registry = SkillRegistry()
+        self.skill_registry.load_all()
         # 执行模式
         self.execution_mode: str = ExecutionMode.HYBRID
 
@@ -141,10 +145,17 @@ class AutonomousTravelAgent:
 
     def reload_tools(self) -> list[str]:
         """
-        重新加载所有工具（包括用户上传的动态技能），
+        重新加载所有工具（包括用户上传的动态技能 + 组合式Skill工具），
         刷新 enabled_tools 集合。返回当前工具名称列表。
         """
         self.tools = get_all_tools()
+        # 合并激活 Skill 提供的自定义工具（去重）
+        skill_tools = self.skill_registry.get_active_tools()
+        existing_names = {t.name for t in self.tools}
+        for st in skill_tools:
+            if st.name not in existing_names:
+                self.tools.append(st)
+                existing_names.add(st.name)
         self.enabled_tools = {t.name for t in self.tools}
         return [t.name for t in self.tools]
 
@@ -158,6 +169,15 @@ class AutonomousTravelAgent:
         # 不再检索长期记忆，避免被过往记录误导
         # 改为：检索与当前输入相关的长期记忆，注入上下文
         long_mem_context = self.long_memory.render_for_context(user_input, top_k=3, max_chars=500)
+
+        # ====== Skill系统：扫描用户输入，自动激活匹配的技能包 ======
+        activated_skills = self.skill_registry.activate_by_triggers(user_input)
+        if activated_skills:
+            self._emit(
+                session_id,
+                "thought",
+                {"content": f"[Skill激活] 已自动激活技能: {', '.join(activated_skills)}"},
+            )
 
         # ====== 跨对话知识共享：按相关性检索已沉淀的用户偏好/约束 ======
         self.shared_knowledge = [
@@ -745,6 +765,11 @@ class AutonomousTravelAgent:
             "请仅输出 JSON，不要 markdown，不要多余文字。"
         )
 
+        # ====== 注入激活 Skill 的系统提示片段 ======
+        skill_system_prompts = self.skill_registry.render_active_system_prompts()
+        if skill_system_prompts:
+            system_prompt += "\n\n" + skill_system_prompts
+
         # 渲染工作记忆
         working_mem_text = self.working_memory.render()
 
@@ -774,6 +799,15 @@ class AutonomousTravelAgent:
             context_prompt += (
                 "【检索到的外部知识（必须标注出处）】\n"
                 f"{rag_context}\n"
+                "=========================================\n"
+            )
+
+        # ====== 注入激活 Skill 的领域知识和工具偏好 ======
+        skill_knowledge = self.skill_registry.render_active_knowledge()
+        if skill_knowledge:
+            context_prompt += (
+                "【激活技能的知识注入】\n"
+                f"{skill_knowledge}\n"
                 "=========================================\n"
             )
 
